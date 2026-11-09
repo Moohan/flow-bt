@@ -1,8 +1,9 @@
 """Flow 2 BLE client implementation."""
+from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Callable, Optional, Union
+from typing import Callable, Union
 
 from bleak import BleakClient
 
@@ -40,7 +41,7 @@ class Flow2Client:
         ...     if msg_type == "live":
         ...         print(f"PM2.5: {payload:.2f}")
         ...
-        >>> client = Flow2Client("E4:3D:7F:05:7C:FA")
+        >>> client = Flow2Client("<device_address>")
         >>> await client.connect()
         >>> await client.start_stream(on_data)
         >>> await asyncio.sleep(10)
@@ -54,10 +55,10 @@ class Flow2Client:
             address: Bluetooth MAC address of the Flow 2 device
         """
         self.address = address
-        self.client: Optional[BleakClient] = None
+        self.client: BleakClient | None = None
         self.is_streaming = False
-        self._keep_alive_task: Optional[asyncio.Task[None]] = None
-        self._data_callback: Optional[DataCallback] = None
+        self._keep_alive_task: asyncio.Task[None] | None = None
+        self._data_callback: DataCallback | None = None
 
     async def connect(self) -> None:
         """Connect to the device and perform authentication.
@@ -97,7 +98,7 @@ class Flow2Client:
             await self.client.disconnect()
             logger.info("Disconnected.")
 
-    async def read_battery(self) -> Optional[int]:
+    async def read_battery(self) -> int | None:
         """Read the battery level from the device.
 
         Returns:
@@ -137,7 +138,7 @@ class Flow2Client:
         self.is_streaming = True
 
         logger.info("Subscribing to data notifications...")
-        await self.client.start_notify(UUID_DATA, self._notification_handler)
+        await self.client.start_notify(UUID_DATA, self._notification_handler)  # type: ignore[arg-type]
 
         logger.info("Sending activation command...")
         await self.client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
@@ -196,7 +197,7 @@ class Flow2Client:
         """
         if len(data) == LIVE_DATA_PACKET_SIZE:
             # Live Data
-            pm_value = decode_live_pm_value(data)
+            pm_value = decode_live_pm_value(bytes(data))
             if self._data_callback and pm_value is not None:
                 self._data_callback("live", pm_value)
         elif len(data) > LIVE_DATA_PACKET_SIZE:
