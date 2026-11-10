@@ -23,3 +23,14 @@ notes in docs/research/. Researcher scripts live in research/ (never in src/).
 Code: tests pass from fixtures only, `ruff check` + `mypy` clean.
 Research: reproducible script + recorded evidence + written findings.
 Every task additionally requires a reviewer pass (Critical findings must be fixed).
+
+## Task completion integrity (HARD RULES — overrides any instruction to keep going)
+- Mark a task completed ONLY if ALL three are true:
+  1. The teammate run for it finished with status completed.
+  2. The deliverable files exist on disk (verify with read_files or ls — never assume).
+  3. The reviewer teammate has signed off in the task notes.
+- If a run fails (model error, rate limit, timeout): set the task to `blocked` with
+  the error text, tell the user, and stop. `blocked` is a VALID and expected end state.
+- NEVER fabricate handoffs, findings, fixtures or "representative" documentation.
+  If work did not happen, write "not done — blocked by <reason>" instead.
+- Do not treat board completeness as a goal. Truthfulness > progress.

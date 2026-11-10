@@ -1,0 +1,20 @@
+# R2 LIVE STREAM CAPTURE
+# Session: 20261105_165924Z
+# Device address: passed via CLI (not recorded in fixture)
+# Keep-alive ACTIVATE response mode: False (section 8 step 4)
+# Trigger: FETCH_HISTORY 01 05 00 to COMMAND
+(...0101), response=True
+
+## GATT SERVICES (discovered by UUID; handles are
+session-specific)
+  CHAR 30390102-4E55-4C10-9DCE-B654F35FDF99 properties=notify svc=30390100-4e55-4c10-9dce-b654f35fdf99 (DATA)
+  CHAR 30390101-4E55-4C10-9DCE-B654F35FDF99 properties=indicate,write svc=30390100-4e55-4c10-9dce-b654f35fdf99 (COMMAND)
+  CHAR 30390201-4E55-4C10-9DCE-B654F35FDF99 properties=write,read svc=30390200-4e55-4c10-9dce-b654f35fdf99 (AUTH)
+
+## COMMAND WRITE: FETCH_HISTORY 01 05 00 (live-stream trigger)
+
+--- NOTIFICATIONS ---
+[2026-11-05T16:59:15.988900+00:00] 07 01 02 00 80 3a 00 00
+
+# Total notifications captured: 1
+# Phases completed: Discovered AUTH/COMMAND/DATA by UUID; Connected + AUTH_KEY accepted; Subscribed to DATA notifications (CCCD 0x0100); Subscribed to COMMAND indications (CCCD 0x0200); No stream-start indication within 8 s; Poll OK: DATA notification after 67 ms (7 bytes)

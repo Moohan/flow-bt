@@ -1,0 +1,21 @@
+# R3 HISTORY DOWNLOAD CAPTURE
+# Session: 20261105_144752Z
+# Device address: passed via CLI (not recorded in fixture)
+# Command: FETCH_HISTORY 010500 written to COMMAND …0101 (response=True)
+# Keep-alive during download: disabled
+
+# GATT SERVICES (relevant characteristics)
+  CHAR 30390101-4e55-4c10-9dce-b654f35fdf99 handle=36 properties=indicate,write svc=30390100-4e55-4c10-9dce-b654f35fdf99
+  CHAR 30390102-4e55-4c10-9dce-b654f35fdf99 handle=39 properties=notify svc=30390100-4e55-4c10-9dce-b654f35fdf99
+  CHAR 30390201-4e55-4c10-9dce-b654f35fdf99 handle=43 properties=write,read svc=30390200-4e55-4c10-9dce-b654f35fdf99
+
+# COMMAND WRITE: [2026-11-05T14:46:22.620936+00:00] 01 05 00
+
+--- NOTIFICATIONS ---
+
+
+# Total notifications captured: 0
+# Max notification size observed: n/a (no notifications)
+# Command write at: 2026-11-05T14:46:22.620936+00:00
+# Download ended by: capture window exhausted
+# Phases completed: Subscribed to DATA notifications; FETCH_HISTORY 010500 written to COMMAND (response=True); FETCH_HISTORY 010500 written to COMMAND (response=True)

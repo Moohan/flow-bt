@@ -7,22 +7,22 @@ air-quality sensor over BLE, downloads its stored history, and parses it.
 - Python >=3.9, bleak>=0.22, pytest + pytest-asyncio, src layout (`src/flow_bt/`)
 - Package: flow-bt; CLI entry point `flow-bt` (`flow_bt.__main__:main`)
 
-## Known protocol facts (validated against hardcoded constants.py)
-- Custom service base: 30390000-4E55-4C10-9DCE-B654F35FDF99
-  - AUTH char `…0201`, COMMAND char `…0101`, DATA char `…0102` (notify)
-- Auth: write 8-byte AUTH_KEY to AUTH char after connect
-- Commands: ACTIVATE = 0x02 (also keep-alive every 5 s), FETCH_HISTORY = 01 05 00
-- Live packet: 20 bytes; PM2.5 = little-endian float32 at offset 8
-- Battery: standard 0x2A19
+## Known protocol facts (see docs/research/protocol-hypotheses.md for the
+## full current list — this section is only the stable core)
+- Service base: 30390000-4E55-4C10-9DCE-B654F35FDF99
+  - AUTH `…0201`, COMMAND `…0101`, DATA `…0102` (notify)
+- ACTIVATE = 0x02 (keep-alive every 5 s); FETCH_HISTORY = bare 0x06 to COMMAND
+- Live packet: 7 bytes `01 02 00 XX XX 00 00` on the COMMAND indication
+  channel; PM2.5 = uint16 LE at offset 3 / 1000
+- Auth: static AUTH_KEY in constants.py; per-session auth behaviour is an
+  open question (docs/research/capture-analysis-2.md)
+- Device retains history across sessions
 
-## Current state / known gaps
-- connect/auth + live stream WORK
-- fetch_history sends the command but notifications are forwarded raw:
-  no chunk reassembly (MTU), no record framing, no history parsing, no progress/timeout
 
-## Hard constraints
-- CI and coders have NO Bluetooth hardware: all parsing must be testable from
-  recorded hex fixtures in tests/fixtures/ via a replay backend
-- Linux BLE via bleak; never hardcode real device MACs in tests
-- Don't break the existing public API (Flow2Client.connect/start_stream/fetch_history)
-  without an ADR in docs/decisions/
+## Hardware constraints
+- James's Windows PC (where the Researcher runs) HAS the Bluetooth dongle:
+  the Researcher runs real BLE scripts itself on this machine.
+- CI and the Coder have NO Bluetooth hardware: all parsing must be testable
+  from recorded hex fixtures in tests/fixtures/ via a replay backend.
+- Linux BLE via bleak; never hardcode real device MACs or secret keys in
+  committed files.

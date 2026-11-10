@@ -1,11 +1,10 @@
 """CLI entry point for Flow BT."""
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import logging
-import sys
-from typing import NoReturn, Union
-
 from bleak import BleakScanner
 
 from flow_bt.client import Flow2Client
@@ -32,8 +31,9 @@ async def read_live(address: str, duration: int) -> None:
     """Read live data for a duration."""
     client = Flow2Client(address)
 
-    def on_data(msg_type: str, payload: Union[float, bytes]) -> None:
+    def on_data(msg_type: str, payload: float | bytes | None) -> None:
         if msg_type == "live":
+            assert isinstance(payload, float)
             print(f"PM2.5: {payload:.2f} µg/m³")
 
     try:

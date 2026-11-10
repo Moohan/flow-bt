@@ -1,0 +1,17 @@
+# SYNTHETIC LIVE STREAM FIXTURE — TEST DATA ONLY, NOT A RESEARCH CAPTURE
+# Session: synthetic_live
+# Device address: fictitious (AA:BB:CC:DD:EE:FF)
+#
+# This fixture contains synthetic 20-byte live DATA notifications for
+# unit-testing the replay backend.  It is NOT a recording from real Flow 2
+# hardware and must not be treated as ground truth for the protocol.
+#
+# Each live packet: 8-byte header + float32 LE PM2.5 at offset 8 + 8 zero bytes.
+# Packet 1: PM2.5 = 12.5 µg/m³
+# Packet 2: PM2.5 ≈ 25.3 µg/m³
+
+--- NOTIFICATIONS ---
+[2026-01-01T00:00:00.000000+00:00] 20 00 00 00 00 00 00 00 00 00 00 48 41 00 00 00 00 00 00 00 00
+[2026-01-01T00:00:01.000000+00:00] 20 00 00 00 00 00 00 00 00 66 66 ca 41 00 00 00 00 00 00 00 00
+
+# Total notifications captured: 2

@@ -1,14 +1,14 @@
 # TASKS — flow-bt agent board (PM-owned)
    ID | Task | Role | Status | Notes |
  |----|------|------|--------|-------|
- | R1 | Dump full GATT table + verify auth on hardware | Researcher | todo | fixture: gatt-dump.md |
- | R2 | Record live stream packets | Researcher | todo | tests/fixtures/live_*.hex |
- | R3 | Capture full history download (all notifications, sizes, timing) after 01 05 00; find framing/end marker, MTU | Researcher | todo | the core unknown |
+ | R1 | Dump full GATT table + verify auth on hardware | Researcher | done | fixture: gatt-dump.md; reviewer signed off (no Critical findings) |
+ | R2 | Record live stream packets | Researcher | done | RESOLVED overnight 2026-11-09→10 (this Windows PC): ACTIVATE 0x02 keep-alive every 5s produces 12 live readings on the COMMAND indication channel (handle 36), 7-byte 01 02 00 XX XX 00 00, PM2.5 ~45.3–45.5 µg/m³. Fixture tests/fixtures/live_overnight_20261109_172036Z.hex (no MAC). Old R2 code only counted DATA notifications and missed these. See docs/handoffs/overnight-20261110.md. |
+ | R3 | Capture full history download (all notifications, sizes, timing) after 01 05 00; find framing/end marker, MTU | Researcher | done | UNBLOCKED by capture-analysis-2.md: history DOES flow on single connection 0x0042 via phone `0x06` write to COMMAND (not `01 05 00`, not a second concurrent connection). Session 1: 22 notifications / 9134 bytes; session 2: 7 / 1301 bytes. AUTH is per-session 8-byte write to 0x002C (static AUTH_KEY absent). R4 (record layout) still needs record parser; trigger is now known. See docs/research/capture-analysis-2.md + docs/handoffs/capture-analysis-2.md. |
  | R4 | Reverse history record layout (fields, offsets, endianness, units, timestamps, checksum?) | Researcher | todo | blocked on R3 |
- | R5 | Edge cases: pairing/bonding, reconnect, mid-download disconnect, max history | Researcher | todo | |
- | C1 | Replay backend + fixture loader in tests/ | Coder | todo | unblocks all C work |
- | C2 | Transport: notification reassembly, download state machine, progress, timeout/retry/reconnect | Coder | todo | needs R3 |
- | C3 | Parsers: live + history records -> dataclasses | Coder | todo | needs R4 + C1 |
+ | R5 | Edge cases: pairing/bonding, reconnect, mid-download disconnect, max history | Researcher | todo | Path 1 assessed: bleak 3.0.2 WinRT has `BleakClient.pair()`; cannot execute without hardware (dongle on this PC). See docs/research/pairing_path_assessment.md. Auth structure analysis: docs/research/auth_structure_analysis.md (4/8 bytes per session, truncated). Fallback recommendation: docs/research/fallback_recommendation.md (option a: fresh phone capture via adb). |
+ | C1 | Replay backend + fixture loader in tests/ | Coder | done | unblocks all C work; reviewer signed off (no Critical findings), 32 tests pass |
+ | C2 | Transport: notification reassembly, download state machine, progress, timeout/retry/reconnect | Coder | done | Reviewed + fixed (silent sub-20-byte DATA drop; fetch_history deadline + disconnect abort). 39 tests pass, ruff + mypy clean. Reviewer sign-off in docs/handoffs/C2.md. |
+ | C3 | Parsers: live + history records -> dataclasses | Coder | in-progress | Live side DONE: decode_live_pm_value handles 7-byte 01 02 00 XX XX 00 00 (tested); locked in with overnight live fixture + regression test (tests/test_replay.py). History side blocked: history does not flow with static AUTH_KEY; full per-session auth unrecoverable from capture; needs R4 + a history fixture. Left for tomorrow per overnight CASCADE. |
  | C4 | CLI: `flow-bt history <addr> --out file.csv/json` | Coder | todo | needs C2+C3 |
- | C5 | Packaging: README, ruff/mypy config, GH Actions CI, pre-commit | Coder | todo | |
+ | C5 | Packaging: README, ruff/mypy config, GH Actions CI, pre-commit | Coder | done | reviewer signed off (no Critical findings); pyproject/ci.yml/pre-commit in place |
  | RV | Review gate on each task | Reviewer | todo | per 01-workflow.md |

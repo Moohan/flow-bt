@@ -1,0 +1,621 @@
+"""Tests for the replay backend and fixture loader.
+
+All tests run without Bluetooth hardware by driving
+:class:`flow_bt.client.Flow2Client` through
+:class:`tests.replay.bleak_replay.ReplayBleakClient`, which stands in for
+:class:`bleak.BleakClient`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+import time
+from pathlib import Path
+from typing import Callable
+from unittest.mock import patch
+
+import pytest
+
+from flow_bt.client import Flow2Client
+from flow_bt.constants import (
+    CMD_FETCH_HISTORY,
+    LIVE_DATA_PACKET_SIZE,
+    UUID_COMMAND,
+    UUID_DATA,
+)
+from flow_bt.protocol import decode_live_pm_value
+from tests.replay.bleak_replay import ReplayBleakClient
+from tests.replay.fixture_loader import FixtureData, load_fixture
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+def _fixture(name: str) -> Path:
+    return FIXTURES_DIR / name
+
+
+# ---------------------------------------------------------------------------
+# Fixture loader tests
+# ---------------------------------------------------------------------------
+
+
+def test_load_fixture_synthetic_has_two_notifications() -> None:
+    """The synthetic fixture contains exactly two live DATA notifications."""
+    data: FixtureData = load_fixture(_fixture("synthetic_live.hex"))
+    assert data.total_notifications == 2
+    assert len(data.notifications) == 2
+    assert data.notifications[0].size == LIVE_DATA_PACKET_SIZE
+    assert data.notifications[1].size == LIVE_DATA_PACKET_SIZE
+
+
+def test_load_fixture_synthetic_pm_values() -> None:
+    """Synthetic notification payloads decode to the expected PM2.5 values."""
+    data: FixtureData = load_fixture(_fixture("synthetic_live.hex"))
+
+    pm0 = decode_live_pm_value(data.notifications[0].data)
+    pm1 = decode_live_pm_value(data.notifications[1].data)
+
+    assert pm0 is not None
+    assert abs(pm0 - 12.5) < 0.001
+    assert pm1 is not None
+    assert abs(pm1 - 25.3) < 0.01
+
+
+def test_load_fixture_research_fixtures_have_zero_notifications() -> None:
+    """Existing research captures yield zero notifications (no DATA on hardware)."""
+    for name in (
+        "gatt_table.hex",
+        "live_20261105_142516Z.hex",
+        "live_20261105_142628Z.hex",
+        "history_20261105_144752Z.hex",
+    ):
+        data: FixtureData = load_fixture(_fixture(name))
+        assert data.total_notifications == 0, f"{name} should have 0 notifications"
+        assert len(data.notifications) == 0
+
+
+def test_load_fixture_history_command_write() -> None:
+    """The history fixture records the FETCH_HISTORY command write."""
+    data: FixtureData = load_fixture(_fixture("history_20261105_144752Z.hex"))
+    assert len(data.command_writes) == 1
+    assert data.command_writes[0].data == bytes.fromhex("010500")
+
+
+def test_load_fixture_gatt_lines() -> None:
+    """The GATT dump fixture parses service/characteristic lines."""
+    data: FixtureData = load_fixture(_fixture("gatt_table.hex"))
+    assert any("30390102" in line for line in data.gatt_lines)
+    assert any("30390201" in line for line in data.gatt_lines)
+
+
+def test_load_fixture_file_not_found() -> None:
+    """Loading a missing fixture raises FileNotFoundError."""
+    with pytest.raises(FileNotFoundError):
+        load_fixture(_fixture("does_not_exist.hex"))
+
+
+def test_load_fixture_overnight_live_decodes_twelve_readings() -> None:
+    """The overnight live fixture (Experiment A) captures 12 real 7-byte live
+    readings on the COMMAND indication channel, each decoding to a PM2.5 value.
+
+    This locks in the live-parser side of C3 against recorded hardware data:
+    every notification matches ``01 02 00 XX XX 00 00`` and decodes via
+    :func:`flow_bt.protocol.decode_live_pm_value`.  No MAC is stored in the
+    fixture.
+    """
+    data: FixtureData = load_fixture(_fixture("live_overnight_20261109_172036Z.hex"))
+    assert data.total_notifications == 12
+    assert len(data.notifications) == 12
+    pm_values: list[float] = []
+    for n in data.notifications:
+        pm = decode_live_pm_value(n.data)
+        assert pm is not None, f"{n.data.hex(' ')} did not decode as a live packet"
+        pm_values.append(pm)
+    # Readings cluster around ~45 ug/m3 (45.312 then 45.504 on the night of
+    # 2026-11-09); assert the band rather than exact values.
+    assert all(45.0 < pm < 46.0 for pm in pm_values), pm_values
+
+
+# ---------------------------------------------------------------------------
+# ReplayBleakClient tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_replay_connect_disconnect() -> None:
+    """Replay client connects and disconnects cleanly."""
+    client = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    assert not client.is_connected
+
+    await client.connect()
+    assert client.is_connected
+
+    await client.disconnect()
+    assert not client.is_connected
+
+
+@pytest.mark.asyncio
+async def test_replay_start_notify_before_connect_raises() -> None:
+    """start_notify before connect raises RuntimeError."""
+    client = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    with pytest.raises(RuntimeError, match="not connected"):
+        await client.start_notify(1, lambda sender, data: None)
+
+
+@pytest.mark.asyncio
+async def test_replay_delivers_preloaded_notifications() -> None:
+    """Pre-loaded notifications are delivered to the start_notify callback."""
+    received: list[bytes] = []
+    pkt = struct.pack("<f", 12.5)
+    payload = b"\x00" * 8 + pkt + b"\x00" * 8
+
+    client = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[payload])
+    await client.connect()
+
+    def cb(sender: int, data: bytearray) -> None:
+        received.append(bytes(data))
+
+    await client.start_notify(1, cb)
+
+    await asyncio.sleep(0.2)
+
+    await client.disconnect()
+    assert len(received) == 1
+    assert received[0] == payload
+
+
+@pytest.mark.asyncio
+async def test_replay_inject_notification() -> None:
+    """inject_notification pushes a payload into the delivery queue."""
+    received: list[bytes] = []
+    client = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    await client.connect()
+
+    def cb(sender: int, data: bytearray) -> None:
+        received.append(bytes(data))
+
+    await client.start_notify(1, cb)
+
+    test_payload = b"\x01\x02\x03\x04"
+    client.inject_notification(test_payload)
+    await asyncio.sleep(0.2)
+
+    await client.disconnect()
+    assert received == [test_payload]
+
+
+@pytest.mark.asyncio
+async def test_replay_records_writes() -> None:
+    """write_gatt_char records every write for later assertion."""
+    client = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    await client.connect()
+
+    await client.write_gatt_char(43, b"\xa5\x97\x14\x69\x30\xb0\x13\x03", response=True)
+    await client.write_gatt_char(36, b"\x01\x05\x00", response=True)
+
+    await client.disconnect()
+
+    assert len(client.writes) == 2
+    assert client.writes[0] == (43, b"\xa5\x97\x14\x69\x30\xb0\x13\x03", True)
+    assert client.writes[1] == (36, b"\x01\x05\x00", True)
+
+
+@pytest.mark.asyncio
+async def test_replay_stop_notify_cancels_delivery() -> None:
+    """stop_notify stops further notification delivery."""
+    received: list[bytes] = []
+    client = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[b"\x00" * 20])
+    await client.connect()
+
+    def cb(sender: int, data: bytearray) -> None:
+        received.append(bytes(data))
+
+    await client.start_notify(1, cb)
+    await asyncio.sleep(0.2)
+
+    await client.stop_notify(1)
+    client.inject_notification(b"\xff" * 20)
+    await asyncio.sleep(0.2)
+
+    await client.disconnect()
+    assert received == [b"\x00" * 20]
+
+
+# ---------------------------------------------------------------------------
+# Flow2Client + ReplayBleakClient integration tests
+# ---------------------------------------------------------------------------
+
+
+async def _run_client_with_replay(
+    notifications: list[bytes],
+    on_data: Callable[[str, object], None],
+) -> ReplayBleakClient:
+    """Helper: connect Flow2Client to ReplayBleakClient and start streaming."""
+    replay = ReplayBleakClient(
+        "AA:BB:CC:DD:EE:FF", notifications=notifications
+    )
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(on_data)
+
+    return replay
+
+
+@pytest.mark.asyncio
+async def test_flow2client_live_stream_decodes_pm25() -> None:
+    """Flow2Client decodes PM2.5 from live packets delivered via the replay backend.
+
+    Note: start_stream subscribes to both DATA and COMMAND, and the replay
+    backend delivers all notifications to every subscribed callback, so a
+    single packet may produce more than one callback.  We assert >= 1 and
+    that every delivered value matches.
+    """
+    received: list[tuple[str, float]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "live":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    pkt = struct.pack("<f", 12.5)
+    payload = b"\x00" * 8 + pkt + b"\x00" * 8
+    replay = await _run_client_with_replay([payload], on_data)
+
+    await asyncio.sleep(0.2)
+    await replay.disconnect()
+
+    assert len(received) >= 1
+    assert all(v == 12.5 for _, v in received)
+
+
+@pytest.mark.asyncio
+async def test_flow2client_history_routes_raw_bytes() -> None:
+    """Flow2Client routes oversized (history) packets as raw bytes via the callback."""
+    received: list[tuple[str, bytes]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "history":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    history_payload = b"\x00" * 40
+    replay = await _run_client_with_replay([history_payload], on_data)
+
+    await asyncio.sleep(0.2)
+    await replay.disconnect()
+
+    assert len(received) == 1
+    assert received[0][0] == "history"
+    assert received[0][1] == history_payload
+
+
+@pytest.mark.asyncio
+async def test_flow2client_fetch_history_writes_command() -> None:
+    """fetch_history writes CMD_FETCH_HISTORY to the COMMAND characteristic."""
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.fetch_history()
+
+    await replay.disconnect()
+
+    cmd_writes = [w for w in replay.writes if w[0] == UUID_COMMAND]
+    assert any(w[1] == CMD_FETCH_HISTORY for w in cmd_writes)
+
+
+@pytest.mark.asyncio
+async def test_flow2client_replay_auth_key_written() -> None:
+    """The AUTH_KEY is written to the AUTH characteristic on connect."""
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+
+    from flow_bt.constants import AUTH_KEY
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+
+    await replay.disconnect()
+
+    assert any(w[1] == AUTH_KEY for w in replay.writes)
+
+
+@pytest.mark.asyncio
+async def test_replay_empty_stream_no_callbacks() -> None:
+    """Empty notification stream delivers no callbacks."""
+    received: list[object] = []
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[])
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+
+    def on_data(msg_type: str, payload: object) -> None:
+        received.append((msg_type, payload))
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(on_data)
+
+    await asyncio.sleep(0.2)
+
+    await replay.disconnect()
+    assert received == []
+
+
+# ---------------------------------------------------------------------------
+# History download tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_uses_0x06_trigger() -> None:
+    """fetch_history writes 0x06 (not the old 01 05 00) to COMMAND."""
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.fetch_history()
+
+    await replay.disconnect()
+
+    cmd_writes = [w for w in replay.writes if w[0] == UUID_COMMAND]
+    assert any(w[1] == bytes([0x06]) for w in cmd_writes)
+    assert not any(w[1] == bytes.fromhex("010500") for w in cmd_writes)
+
+
+@pytest.mark.asyncio
+async def test_start_stream_subscribes_to_data_and_command() -> None:
+    """start_stream subscribes to both DATA notifications and COMMAND indications."""
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(lambda m, p: None)
+
+    subs = replay.subscriptions
+    assert UUID_DATA in subs, f"DATA {UUID_DATA} not in subscriptions {subs}"
+    assert UUID_COMMAND in subs, f"COMMAND {UUID_COMMAND} not in subscriptions {subs}"
+
+    await replay.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_history_chunk_reassembly() -> None:
+    """Multiple history notifications are accumulated in the reassembly buffer."""
+    chunk1 = b"\x02" * 30   # history-sized (>20 bytes)
+    chunk2 = b"\x03" * 25   # history-sized (>20 bytes)
+
+    received: list[tuple[str, bytes]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "history":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    replay = ReplayBleakClient(
+        "AA:BB:CC:DD:EE:FF", notifications=[chunk1, chunk2]
+    )
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_timeout = 0.1  # short timeout for test
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(on_data)
+        # Allow notifications to be pulled from queue and buffered
+        await asyncio.sleep(0.5)
+
+    # Both chunks should be in the reassembly buffer
+    assert len(client._history_buffer) == 55  # 30 + 25
+    assert bytes(client._history_buffer) == chunk1 + chunk2
+
+    # Immediate per-chunk callbacks were also delivered
+    assert len(received) == 2
+    assert received[0][1] == chunk1
+    assert received[1][1] == chunk2
+
+    await replay.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_delivers_reassembled_data() -> None:
+    """fetch_history waits for silence timeout then delivers reassembled data."""
+    chunk = b"\x04" * 40  # single history-sized notification
+
+    received: list[tuple[str, bytes]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "history":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    replay = ReplayBleakClient(
+        "AA:BB:CC:DD:EE:FF", notifications=[chunk]
+    )
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_timeout = 0.1  # short timeout for test
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(on_data)
+
+        # fetch_history sends 0x06, then waits for silence timeout
+        await client.fetch_history()
+
+    await replay.disconnect()
+
+    # History data delivered via callback (complete reassembled buffer)
+    assert len(received) >= 1
+    # The immediate per-chunk callback + the fetch_history completion callback
+    # both deliver the same chunk data
+    assert any(p == chunk for _, p in received if isinstance(p, bytes))
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_undersized_packet_delivered_not_dropped() -> None:
+    """Sub-20-byte DATA packets are delivered raw, never silently dropped.
+
+    Real captures show 14-byte DATA packets alongside ~415-byte history
+    notifications; the size heuristic must not discard them.
+    """
+    received: list[tuple[str, bytes]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "history":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    short_packet = bytes(range(1, 15))  # 14-byte DATA packet
+    replay = ReplayBleakClient(
+        "AA:BB:CC:DD:EE:FF", notifications=[short_packet]
+    )
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_timeout = 0.1
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(on_data)
+        await asyncio.sleep(0.5)
+
+    await client.stop_stream()
+    await replay.disconnect()
+
+    # Delivered raw via callback ...
+    assert len(received) == 1
+    assert received[0][1] == short_packet
+    # ... but not folded into the chunk-reassembly buffer (>20-byte chunks only)
+    assert len(client._history_buffer) == 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_deadline_when_device_silent() -> None:
+    """fetch_history must return on the hard deadline with a silent device."""
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[])
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_download_timeout = 0.2
+    client._history_timeout = 60.0  # silence path must not fire first
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(lambda m, p: None)
+        start = time.monotonic()
+        await client.fetch_history()
+        elapsed = time.monotonic() - start
+
+    await client.stop_stream()
+    await replay.disconnect()
+    assert 0.1 <= elapsed < 5.0, f"fetch_history took {elapsed:.2f}s"
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_aborts_on_disconnect() -> None:
+    """fetch_history must terminate when the device disconnects mid-download."""
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[])
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_download_timeout = 60.0
+    client._history_timeout = 60.0
+
+    async def disconnect_later() -> None:
+        await asyncio.sleep(0.2)
+        await replay.disconnect()
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        start = time.monotonic()
+        await asyncio.gather(client.fetch_history(), disconnect_later())
+        elapsed = time.monotonic() - start
+
+    await client.stop_stream()
+    await replay.disconnect()
+    assert 0.1 <= elapsed < 5.0, f"fetch_history took {elapsed:.2f}s"
+
+
+# ---------------------------------------------------------------------------
+# 7-byte live packet integration tests (real hardware format)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_flow2client_live_stream_decodes_7byte_data_packet() -> None:
+    """A 7-byte live DATA notification is decoded as a live PM2.5 reading.
+
+    Real hardware sends 01 02 00 XX XX 00 00 on the DATA characteristic;
+    previously these were misclassified as undersized history packets.
+    """
+    received: list[tuple[str, float]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "live":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    # 01 02 00 80 3a 00 00 -> 14.976 µg/m³
+    pkt = bytes([0x01, 0x02, 0x00, 0x80, 0x3A, 0x00, 0x00])
+    replay = await _run_client_with_replay([pkt], on_data)
+
+    await asyncio.sleep(0.2)
+    await replay.disconnect()
+
+    assert len(received) >= 1
+    assert all(abs(v - 14.976) < 0.001 for _, v in received)
+
+
+@pytest.mark.asyncio
+async def test_flow2client_command_indication_decodes_7byte_live() -> None:
+    """A 7-byte COMMAND indication matching the live pattern is decoded as live.
+
+    The live-polish run showed 01 02 00 c0 84 00 00 arriving on the COMMAND
+    indication channel.  Previously _command_handler dropped all COMMAND
+    indications, so live readings on that channel were missed entirely.
+
+    Note: start_stream subscribes to both DATA and COMMAND, and the replay
+    backend delivers all notifications to every subscribed callback, so a
+    single packet may produce more than one callback.  We assert >= 1 and
+    that every delivered value matches.
+    """
+    received: list[tuple[str, float]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "live":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    pkt = bytes([0x01, 0x02, 0x00, 0xC0, 0x84, 0x00, 0x00])  # 33.984 µg/m³
+    replay = await _run_client_with_replay([pkt], on_data)
+
+    # Additionally route directly to the COMMAND handler (as bleak would for
+    # an indication on the COMMAND characteristic) to confirm it decodes live.
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._data_callback = on_data
+    client._command_handler(36, bytearray(pkt))
+
+    await asyncio.sleep(0.2)
+    await replay.disconnect()
+
+    assert len(received) >= 1
+    assert all(abs(v - 33.984) < 0.001 for _, v in received)
+
+
+@pytest.mark.asyncio
+async def test_flow2client_7byte_non_live_data_delivered_as_history() -> None:
+    """A 7-byte DATA packet that does not match the live pattern is delivered
+    raw as history, never silently dropped."""
+    received: list[tuple[str, bytes]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "history":
+            received.append((msg_type, payload))  # type: ignore[arg-type]
+
+    # 7 bytes but wrong header/footer -> not a live packet
+    pkt = bytes(range(1, 8))  # 01 02 03 04 05 06 07 (no 00 00 footer)
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[pkt])
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(on_data)
+
+    await asyncio.sleep(0.2)
+    await replay.disconnect()
+
+    assert len(received) >= 1
+    assert received[0][0] == "history"
+    assert received[0][1] == pkt
+    assert len(client._history_buffer) == 0  # not folded into reassembly buffer
+

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Callable, Union
 
 from bleak import BleakClient
@@ -59,6 +60,13 @@ class Flow2Client:
         self.is_streaming = False
         self._keep_alive_task: asyncio.Task[None] | None = None
         self._data_callback: DataCallback | None = None
+
+        # History download state
+        self._history_buffer = bytearray()
+        self._history_complete = asyncio.Event()
+        self._last_history_time: float | None = None
+        self._history_timeout = 10.0  # seconds of silence before download complete
+        self._history_download_timeout = 60.0  # hard overall deadline for fetch_history
 
     async def connect(self) -> None:
         """Connect to the device and perform authentication.
@@ -140,6 +148,9 @@ class Flow2Client:
         logger.info("Subscribing to data notifications...")
         await self.client.start_notify(UUID_DATA, self._notification_handler)  # type: ignore[arg-type]
 
+        logger.info("Subscribing to command indications...")
+        await self.client.start_notify(UUID_COMMAND, self._command_handler)  # type: ignore[arg-type]
+
         logger.info("Sending activation command...")
         await self.client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
 
@@ -167,15 +178,21 @@ class Flow2Client:
                 await self.client.stop_notify(UUID_DATA)
             except Exception as e:
                 # Cleanup may fail if connection broken; intentional suppression
-                logger.warning(f"Error stopping notifications: {e}")
+                logger.warning(f"Error stopping data notifications: {e}")
+            try:
+                await self.client.stop_notify(UUID_COMMAND)
+            except Exception as e:
+                logger.warning(f"Error stopping command indications: {e}")
 
         logger.info("Streaming stopped.")
 
     async def fetch_history(self) -> None:
         """Trigger the device to dump its history data.
 
-        History data will be received via the data callback registered
-        with start_stream().
+        Sends the FETCH_HISTORY (0x06) trigger to the COMMAND characteristic
+        and waits for the download to complete (terminated by silence
+        timeout).  Reassembled history data is delivered via the data
+        callback registered with :meth:`start_stream`.
 
         Raises:
             NotConnectedError: If client is not connected
@@ -183,29 +200,115 @@ class Flow2Client:
         if not self.client or not self.client.is_connected:
             raise NotConnectedError("Client not connected.")
 
-        logger.info("Sending FETCH HISTORY command...")
+        # Reset history download state
+        self._history_buffer.clear()
+        self._history_complete.clear()
+        self._last_history_time = time.monotonic()
+        download_deadline = time.monotonic() + self._history_download_timeout
+
+        logger.info("Sending FETCH HISTORY command (0x06)...")
         await self.client.write_gatt_char(
             UUID_COMMAND, CMD_FETCH_HISTORY, response=True
         )
 
+        # Wait for download to complete (silence-based termination), bounded
+        # by a hard overall deadline so a silent device cannot block forever.
+        while not self._history_complete.is_set():
+            if not self.client or not self.client.is_connected:
+                logger.info("History download aborted: device disconnected")
+                self._history_complete.set()
+                break
+            if time.monotonic() > download_deadline:
+                logger.info(
+                    "History download deadline reached: "
+                    f"{len(self._history_buffer)} bytes buffered, "
+                    f"no end-of-download marker seen"
+                )
+                self._history_complete.set()
+                break
+            await asyncio.sleep(0.5)
+            if self._last_history_time is not None:
+                elapsed = time.monotonic() - self._last_history_time
+                if elapsed > self._history_timeout:
+                    logger.info(
+                        f"History download complete: "
+                        f"{len(self._history_buffer)} bytes "
+                        f"after {elapsed:.1f}s silence"
+                    )
+                    self._history_complete.set()
+
+        # Deliver reassembled history data via callback
+        history_data = bytes(self._history_buffer)
+        if self._data_callback and history_data:
+            self._data_callback("history", history_data)
+
     def _notification_handler(self, sender: int, data: bytearray) -> None:
-        """Handle incoming data packets.
+        """Handle incoming data packets from the DATA characteristic.
+
+        Live packets (20-byte float32 or 7-byte uint16 format observed on
+        real hardware) are decoded for PM2.5 and delivered immediately.
+        History packets (>20 bytes) are buffered for chunk reassembly
+        across multiple notifications.  Undersized non-live packets are
+        delivered raw so the caller can inspect them — nothing is silently
+        dropped.
 
         Args:
             sender: Characteristic handle
             data: Received data bytes
         """
-        if len(data) == LIVE_DATA_PACKET_SIZE:
-            # Live Data
-            pm_value = decode_live_pm_value(bytes(data))
-            if self._data_callback and pm_value is not None:
-                self._data_callback("live", pm_value)
-        elif len(data) > LIVE_DATA_PACKET_SIZE:
-            # History Data
+        data_bytes = bytes(data)
+
+        # Try live-packet decode first (20-byte float32 or 7-byte uint16).
+        pm_value = decode_live_pm_value(data_bytes)
+        if pm_value is not None:
             if self._data_callback:
-                self._data_callback("history", bytes(data))
+                self._data_callback("live", pm_value)
+            return
+
+        if len(data) > LIVE_DATA_PACKET_SIZE:
+            # History Data — buffer for chunk reassembly across notifications
+            self._history_buffer.extend(data)
+            self._last_history_time = time.monotonic()
+            # Also deliver immediately for real-time processing
+            if self._data_callback:
+                self._data_callback("history", data_bytes)
+        elif len(data) > 0:
+            # Undersized DATA packet (non-live short frames, history
+            # framing bytes seen on real captures).  Never silently drop
+            # non-empty DATA: deliver raw bytes so the caller can inspect them.
+            logger.info(
+                "Undersized DATA packet (%d bytes): %s",
+                len(data),
+                data_bytes.hex(),
+            )
+            if self._data_callback:
+                self._data_callback("history", data_bytes)
         else:
-            logger.debug(f"Unknown packet size: {len(data)}")
+            logger.debug("Empty DATA packet received")
+
+    def _command_handler(self, sender: int, data: bytearray) -> None:
+        """Handle COMMAND characteristic indications.
+
+        COMMAND indications may carry live readings (7-byte
+        ``01 02 00 XX XX 00 00`` pattern observed on real hardware) in
+        addition to status updates.  Matching indications are decoded as
+        live PM2.5 readings and delivered via the data callback.  Other
+        indications are logged at debug level.
+
+        bleak automatically sends the ATT Confirmation for indications,
+        so no manual confirmation is needed.
+
+        Args:
+            sender: Characteristic handle
+            data: Received indication bytes
+        """
+        data_bytes = bytes(data)
+        pm_value = decode_live_pm_value(data_bytes)
+        if pm_value is not None:
+            if self._data_callback:
+                self._data_callback("live", pm_value)
+            return
+        logger.debug(f"COMMAND indication: {data_bytes.hex()}")
 
     async def _keep_alive_loop(self) -> None:
         """Send activation command periodically to keep stream alive."""

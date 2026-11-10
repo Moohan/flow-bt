@@ -1,0 +1,21 @@
+# R2 LIVE STREAM CAPTURE
+# Session: 20261105_142628Z
+# Device address: passed via CLI (not recorded in fixture)
+# Keep-alive ACTIVATE response mode: False
+# Alt-command probe: True
+
+# GATT SERVICES (relevant characteristics)
+  CHAR 00002a19-0000-1000-8000-00805f9b34fb handle=32 properties=notify,read svc=0000180f-0000-1000-8000-00805f9b34fb
+# Battery Level: 100% raw=64
+# PHASE P1: subscribe DATA notify
+#   ACTIVATE (0x02) sent response=True
+#   Alt command 01 written response=True
+#   Alt command 03 written response=True
+# PHASE P2: subscribe DATA notify
+#   Alt command 01 written response=True
+#   Alt command 03 written response=True
+
+--- NOTIFICATIONS ---
+
+# Total notifications captured: 0
+# Phases completed: P1 single ACTIVATE no keep-alive; P2 ACTIVATE keep-alive response=False

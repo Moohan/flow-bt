@@ -1,0 +1,10 @@
+# Flow 2 HISTORY experiment fixture (Experiment B)
+# Session: 20261109_172512Z
+# Duration: 60s
+# Notifications captured: 1
+# Auth used: static AUTH_KEY (full per-session-1 value unrecoverable from capture)
+# No device MAC address is recorded in this fixture.
+# COMMAND WRITE: [2026-11-09T17:24:12.629250+00:00] 06
+--- NOTIFICATIONS ---
+[2026-11-09T17:24:12.659124+00:00] 3 01 06 02
+# Total notifications captured: 1

@@ -13,7 +13,13 @@ AUTH_KEY: Final[bytes] = bytes([0xA5, 0x97, 0x14, 0x69, 0x30, 0xB0, 0x13, 0x03])
 
 # Commands
 CMD_ACTIVATE: Final[bytes] = bytes([0x02])
-CMD_FETCH_HISTORY: Final[bytes] = bytes.fromhex("010500")
+CMD_FETCH_HISTORY: Final[bytes] = bytes([0x06])
 
 # Packet sizes
 LIVE_DATA_PACKET_SIZE: Final[int] = 20
+LIVE_DATA_PACKET_SIZE_7BYTE: Final[int] = 7
+
+# 7-byte live packet pattern observed on real Flow 2 hardware:
+#   [0x01][0x02][0x00][uint16 LE PM2.5*1000][0x00][0x00]
+LIVE_7BYTE_HEADER: Final[bytes] = bytes([0x01, 0x02, 0x00])
+LIVE_7BYTE_FOOTER: Final[bytes] = bytes([0x00, 0x00])

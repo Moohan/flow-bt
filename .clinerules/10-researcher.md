@@ -10,3 +10,6 @@ You investigate the Flow 2 BLE protocol on real hardware and produce evidence.
   docs/research/<topic>.md stating findings with evidence (hex excerpts) and
   confidence. Explicitly list UNKNOWNs — do not guess.
 - Finish by writing docs/handoffs/<task-id>.md and setting the task to in-review.
+- You run on the Windows PC which has the Bluetooth dongle attached: you DO
+  have hardware. Run your bleak scripts directly and capture real output.
+  Never claim you lack hardware.

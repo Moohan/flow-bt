@@ -70,3 +70,5 @@ Thumbs.db
 .desloppify/
 .claude/
 .pytest_cache/
+
+research/captures/
