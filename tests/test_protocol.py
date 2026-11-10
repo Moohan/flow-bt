@@ -2,7 +2,7 @@
 
 import struct
 
-from flow_bt.protocol import decode_live_pm_value
+from flow_bt.protocol import decode_live_pm_value, parse_history_records
 
 
 class TestDecodeLivePMValue:
@@ -109,3 +109,178 @@ class TestDecodeLivePMValue:
         packet = bytes([0x01, 0x02, 0x00, 0x80, 0x3A, 0x00, 0x00, 0x00])
         result = decode_live_pm_value(packet)
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# History record parsing (research R4: [type:1][ts:4 LE][value:4 LE f32][extra:N])
+# ---------------------------------------------------------------------------
+
+
+def _make_record(
+    record_type: int, timestamp: int, value: float, extra: bytes = b""
+) -> bytes:
+    """Build a single history record: type + ts(LE) + value(LE f32) + extra."""
+    return (
+        bytes([record_type])
+        + struct.pack("<I", timestamp)
+        + struct.pack("<f", value)
+        + extra
+    )
+
+
+class TestParseHistoryRecords:
+    """Tests for history record parsing from reassembled DATA streams."""
+
+    def test_single_13_byte_record(self) -> None:
+        """A dominant 13-byte record: type + timestamp + value + 4 extra bytes."""
+        data = _make_record(0x03, 0x6AF1BAEF, 2.0, b"\x03\x03\x00\x00")
+        records = parse_history_records(data)
+        assert len(records) == 1
+        r = records[0]
+        assert r.record_type == 0x03
+        assert r.timestamp == 0x6AF1BAEF
+        assert abs(r.value - 2.0) < 0.001
+        assert r.extra == b"\x03\x03\x00\x00"
+        assert r.offset == 0
+
+    def test_multiple_packed_records(self) -> None:
+        """Several records packed back-to-back are each sliced correctly."""
+        data = (
+            _make_record(0x01, 0x6AF1BBDE, 5.2908, b"\x01\x04\x01\x01")
+            + _make_record(0x02, 0x6AF1BBDE, 224.0, b"\x01\x04\x01\x01")
+            + _make_record(0x08, 0x6AF1BBDE, 100.0, b"\x05\x04\x00\x00")
+        )
+        records = parse_history_records(data)
+        assert len(records) == 3
+        assert records[0].record_type == 0x01
+        assert abs(records[0].value - 5.2908) < 0.001
+        assert records[1].record_type == 0x02
+        assert abs(records[1].value - 224.0) < 0.001
+        assert records[2].record_type == 0x08
+        assert abs(records[2].value - 100.0) < 0.001
+        assert records[0].offset == 0
+        assert records[1].offset == 13
+        assert records[2].offset == 26
+
+    def test_nine_byte_record_no_extra(self) -> None:
+        """A minimal 9-byte record (type+ts+value, no extra) parses cleanly."""
+        data = _make_record(0x02, 0x6AF1C323, 215.0)
+        records = parse_history_records(data)
+        assert len(records) == 1
+        r = records[0]
+        assert r.record_type == 0x02
+        assert r.timestamp == 0x6AF1C323
+        assert abs(r.value - 215.0) < 0.001
+        assert r.extra == b""
+
+    def test_empty_data(self) -> None:
+        """Empty input yields no records, no exception."""
+        assert parse_history_records(b"") == []
+
+    def test_too_short_for_header(self) -> None:
+        """Fewer than 9 bytes yields no records."""
+        assert parse_history_records(b"\x03\xef\xba") == []
+        assert parse_history_records(b"\x03\xef\xba\xf1\x6a\x00\x00") == []
+
+    def test_invalid_type_byte_skipped(self) -> None:
+        """A byte that is not a known record type does not start a record."""
+        data = bytes([0xFF]) + struct.pack("<I", 0x6AF1BAEF) + struct.pack("<f", 2.0)
+        assert parse_history_records(data) == []
+
+    def test_implausible_timestamp_skipped(self) -> None:
+        """A valid type byte with an out-of-range timestamp is not a record."""
+        assert parse_history_records(_make_record(0x03, 0x00000000, 2.0)) == []
+        assert parse_history_records(_make_record(0x03, 0x70000000, 2.0)) == []
+
+    def test_truncated_trailing_bytes_skipped(self) -> None:
+        """Trailing bytes too short for a full header are skipped, not raised."""
+        valid = _make_record(0x03, 0x6AF1BAEF, 2.0, b"\x03\x03\x00\x00")
+        records = parse_history_records(valid + b"\x03\xef\xba")
+        assert len(records) == 1
+        assert records[0].value == 2.0
+
+    def test_extra_bytes_containing_fake_ts_do_not_split_record(self) -> None:
+        """Bytes inside ``extra`` that look like type+ts do not start a record."""
+        fake_extra = bytes([0x03]) + struct.pack("<I", 0x6AF1C000)
+        data = _make_record(0x01, 0x6AF1BAEF, 10.0, fake_extra)
+        records = parse_history_records(data)
+        assert len(records) == 1
+        assert records[0].extra == fake_extra
+
+    def test_mixed_record_lengths(self) -> None:
+        """Records of different lengths (9, 13, 15) parse with correct extents."""
+        data = (
+            _make_record(0x02, 0x6AF1C323, 215.0)
+            + _make_record(0x03, 0x6AF1BAEF, 2.0, b"\x03\x03\x00\x00")
+            + _make_record(0x08, 0x6AF1BBDE, 100.0, b"\x05\x04\x00\x00")
+        )
+        records = parse_history_records(data)
+        assert len(records) == 3
+        assert records[0].offset == 0
+        assert records[0].extra == b""
+        assert records[1].offset == 9
+        assert records[1].extra == b"\x03\x03\x00\x00"
+        assert records[2].offset == 22
+        assert abs(records[2].value - 100.0) < 0.001
+
+
+class TestHistoryRecordFromFixture:
+    """Integration-style tests parsing the real Nov-9 app-capture fixture."""
+
+    def _load_stream(self, name: str) -> bytes:
+        from pathlib import Path
+
+        from tests.replay.fixture_loader import load_fixture
+
+        fixture = Path(__file__).resolve().parent / "fixtures" / name
+        data = load_fixture(fixture)
+        return b"".join(notif.data for notif in data.notifications)
+
+    def test_fixture_parses_all_notifications(self) -> None:
+        """All 29 notifications concatenate into history records (research R4).
+
+        The research scan found 179 timestamp-like positions, but one of them
+        (stream offset 1834) is a false positive: it sits inside another
+        record's ``extra`` bytes and has rec_len=5, below the 9-byte minimum
+        header.  The parser correctly rejects it, yielding 178 valid records.
+        """
+        stream = self._load_stream("history_appcapture_20261109.hex")
+        records = parse_history_records(stream)
+        assert len(records) == 178
+
+    def test_fixture_first_and_last_records(self) -> None:
+        """First record matches capture evidence; last is the 9-byte end candidate."""
+        stream = self._load_stream("history_appcapture_20261109.hex")
+        records = parse_history_records(stream)
+
+        # One false-positive start (offset 1834, rec_len=5) is correctly
+        # rejected, so 178 valid records instead of the research scan's 179.
+        assert len(records) == 178
+        first = records[0]
+        assert first.record_type == 0x03
+        assert first.timestamp == 0x6AF1BAEF
+        assert abs(first.value - 2.0) < 0.001
+        assert first.extra == b"\x03\x03\x00\x00"
+
+        last = records[-1]
+        assert last.record_type == 0x02
+        assert last.timestamp == 0x6AF1C323
+        assert abs(last.value - 215.0) < 0.001
+        assert last.extra == b""
+        assert len(stream) - last.offset == 9  # 9-byte record to end of stream
+
+    def test_fixture_all_values_finite(self) -> None:
+        """No record in the fixture decodes to a non-finite float32."""
+        import math
+
+        stream = self._load_stream("history_appcapture_20261109.hex")
+        records = parse_history_records(stream)
+        assert all(math.isfinite(r.value) for r in records)
+
+    def test_fixture_type_set_matches_research(self) -> None:
+        """Observed type codes match research R4 type set."""
+        stream = self._load_stream("history_appcapture_20261109.hex")
+        records = parse_history_records(stream)
+        types_seen = {r.record_type for r in records}
+        expected = {0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0D}
+        assert types_seen == expected

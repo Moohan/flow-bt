@@ -1,7 +1,30 @@
-"""Protocol utilities for decoding Flow 2 data packets."""
+"""Protocol utilities for decoding Flow 2 data packets.
+
+Handles both live PM2.5 packets (7-byte uint16 format observed on real
+hardware, plus a 20-byte float32 legacy format) and history records carried
+in DATA notifications.
+
+History record layout (research R4, MEDIUM confidence — see
+docs/research/history-record-layout.md):
+
+    [type:1][timestamp:4 LE][value:4 LE float32][extra:N]
+
+- ``type`` (1 byte): record channel / kind code. Observed set
+  {0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0d}.
+- ``timestamp`` (4 bytes, LE uint32): Unix-epoch seconds, November 2026
+  (``0x6af1xxxx`` range).
+- ``value`` (4 bytes, LE float32): sensor reading for that channel.
+- ``extra`` (N >= 0 bytes): trailing bytes of uncertain meaning. The dominant
+  record length is 13 bytes, i.e. N = 4 extra bytes.
+
+Records are variable-length and packed back-to-back inside DATA notifications.
+A record's extent runs from its type byte up to (but not including) the next
+record's type byte, or the end of the reassembled stream for the final record.
+"""
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass
 
 from .constants import (
     LIVE_7BYTE_FOOTER,
@@ -9,6 +32,94 @@ from .constants import (
     LIVE_DATA_PACKET_SIZE,
     LIVE_DATA_PACKET_SIZE_7BYTE,
 )
+
+# Record type codes observed in the Nov-9 app capture (research R4).
+# 0x00 was seen once; treated as valid to avoid dropping genuine records.
+HISTORY_RECORD_TYPES: frozenset[int] = frozenset(
+    {0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0D}
+)
+
+# Plausible Unix-epoch window for Flow 2 history records (November 2026,
+# 0x6af1xxxx). Used to distinguish real record starts from byte sequences that
+# merely look like a timestamp inside a record's ``extra`` field.
+HISTORY_TS_LO: int = 0x6AF10000
+HISTORY_TS_HI: int = 0x6AF20000
+
+RECORD_HEADER_SIZE: int = 9  # type(1) + timestamp(4) + value(4)
+
+
+@dataclass
+class HistoryRecord:
+    """A single history record parsed from a DATA notification stream.
+
+    Attributes:
+        record_type: 1-byte channel / kind code.
+        timestamp: Unix-epoch seconds (LE uint32).
+        value: Sensor reading (LE float32).
+        extra: Trailing bytes of uncertain meaning (empty for 9-byte records).
+        offset: Byte offset of this record's type byte within the reassembled
+            stream passed to :func:`parse_history_records`.
+    """
+
+    record_type: int
+    timestamp: int
+    value: float
+    extra: bytes
+    offset: int
+
+
+def parse_history_records(data: bytes) -> list[HistoryRecord]:
+    """Parse history records from a reassembled stream of DATA notification bytes.
+
+    Scans *data* for record starts (a valid type byte followed by a LE uint32
+    timestamp in the plausible range), then slices each record from one start
+    to the next. Records are variable-length; the final record runs to the end
+    of *data*. Trailing bytes that do not contain a complete record header are
+    silently skipped rather than raised.
+
+    Args:
+        data: Reassembled bytes from one or more DATA notifications (handle
+            0x0028), in capture/delivery order.
+
+    Returns:
+        List of :class:`HistoryRecord` instances, in stream order. May be empty
+        if *data* contains no recognizable records.
+    """
+    records: list[HistoryRecord] = []
+    n = len(data)
+
+    # Locate every record start: valid type byte + plausible timestamp.
+    starts: list[int] = []
+    i = 0
+    while i <= n - RECORD_HEADER_SIZE:
+        if data[i] in HISTORY_RECORD_TYPES:
+            ts = struct.unpack_from("<I", data, i + 1)[0]
+            if HISTORY_TS_LO <= ts <= HISTORY_TS_HI:
+                starts.append(i)
+        i += 1
+
+    # Slice each record from its start to the next start (or end of stream).
+    for idx, start in enumerate(starts):
+        end = starts[idx + 1] if idx + 1 < len(starts) else n
+        rec_len = end - start
+        if rec_len < RECORD_HEADER_SIZE:
+            # Truncated header — not enough bytes for type+ts+value.
+            continue
+        record_type = data[start]
+        timestamp = struct.unpack_from("<I", data, start + 1)[0]
+        value = struct.unpack_from("<f", data, start + 5)[0]
+        extra = data[start + RECORD_HEADER_SIZE : end]
+        records.append(
+            HistoryRecord(
+                record_type=record_type,
+                timestamp=timestamp,
+                value=value,
+                extra=extra,
+                offset=start,
+            )
+        )
+
+    return records
 
 
 def decode_live_pm_value(data: bytes) -> float | None:

@@ -1,0 +1,14 @@
+# History capture extracted from research/captures/plume_app_sync_20261105.pcapng
+# Session: 20261105
+# Device address: not recorded (passed via CLI / capture anonymised)
+# No MAC addresses or secret values in this fixture.
+# Timestamps are capture-relative seconds from capture start.
+# Each DATA notification is the ATT value on handle 0x0028.
+# One notification per line: [timestamp] <size_decimal> <hex payload>
+
+--- NOTIFICATIONS ---
+
+# Total notifications captured: 0
+# Total notification payload bytes: 0
+# Complete: 0  Truncated(by recorder): 63
+

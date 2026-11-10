@@ -1,10 +1,96 @@
 """Tests for CLI entry point."""
 
 import contextlib
+import json
 import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from flow_bt.__main__ import main
+from flow_bt.__main__ import _write_csv, _write_json, main
+from flow_bt.protocol import HistoryRecord
+
+
+def _make_records() -> list[HistoryRecord]:
+    return [
+        HistoryRecord(
+            record_type=0x03,
+            timestamp=0x6AF1BAEF,
+            value=2.0,
+            extra=b"\x03\x03\x00\x00",
+            offset=0,
+        ),
+        HistoryRecord(
+            record_type=0x02,
+            timestamp=0x6AF1C323,
+            value=215.0,
+            extra=b"",
+            offset=13,
+        ),
+    ]
+
+
+def test_write_csv(tmp_path: Path) -> None:
+    """CSV writer produces correct header and rows."""
+    out = tmp_path / "out.csv"
+    records = _make_records()
+    _write_csv(records, out)
+
+    text = out.read_text(encoding="utf-8")
+    lines = text.strip().splitlines()
+    assert lines[0] == "offset,record_type,timestamp,timestamp_iso,value,extra_hex"
+    assert len(lines) == 3  # header + 2 rows
+
+    # Row 1
+    assert "0x03" in lines[1]
+    assert "1794226927" in lines[1]  # 0x6af1baef
+    assert "2.000000" in lines[1]
+    assert "03030000" in lines[1]
+
+    # Row 2
+    assert "0x02" in lines[2]
+    assert "1794229027" in lines[2]  # 0x6af1c323
+    assert "215.000000" in lines[2]
+    assert lines[2].endswith(",")  # empty extra_hex -> trailing comma
+
+
+def test_write_json(tmp_path: Path) -> None:
+    """JSON writer produces correct structure."""
+    out = tmp_path / "out.json"
+    records = _make_records()
+    _write_json(records, out)
+
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert len(data) == 2
+    assert data[0]["record_type"] == 3
+    assert data[0]["record_type_hex"] == "0x03"
+    assert data[0]["timestamp"] == 0x6AF1BAEF
+    assert data[0]["value"] == 2.0
+    assert data[0]["extra_hex"] == "03030000"
+    assert data[1]["record_type"] == 2
+    assert data[1]["value"] == 215.0
+    assert data[1]["extra_hex"] == ""
+
+
+def test_main_history_command() -> None:
+    """Test history command does not crash with a mocked client."""
+    with patch.object(
+        sys, "argv", ["flow-bt", "history", "AA:BB:CC:DD:EE:FF", "--out", "out.csv"]
+    ), patch("flow_bt.__main__.Flow2Client") as mock_client:
+        mock_client_instance = type(
+            "MockClient",
+            (),
+            {
+                "connect": AsyncMock(),
+                "start_stream": AsyncMock(),
+                "fetch_history": AsyncMock(),
+                "disconnect": AsyncMock(),
+            },
+        )()
+        mock_client.return_value = mock_client_instance
+
+        # Should not raise (device won't respond, but connection attempt is mocked)
+        with contextlib.suppress(SystemExit):
+            main()
 
 
 def test_main_no_args() -> None:
@@ -33,11 +119,13 @@ def test_main_read_command() -> None:
         "flow_bt.__main__.asyncio.sleep"
     ):
         mock_client_instance = type(
-            "MockClient", (), {
+            "MockClient",
+            (),
+            {
                 "connect": AsyncMock(),
                 "start_stream": AsyncMock(),
-                "disconnect": AsyncMock()
-            }
+                "disconnect": AsyncMock(),
+            },
         )()
         mock_client.return_value = mock_client_instance
 
