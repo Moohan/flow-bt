@@ -226,7 +226,7 @@ Open the forthcoming btsnoop/pcap in `docs/fixtures/` (filename TBD — do not h
 - `docs/research/gatt-dump.md`, `docs/research/live-stream.md`, `docs/research/history-download.md` — R1–R3 findings
 - `docs/handoffs/R1.md`, `docs/handoffs/R2.md`, `docs/handoffs/R3.md` — handoffs with review notes
 - `src/flow_bt/constants.py`, `src/flow_bt/protocol.py`, `src/flow_bt/client.py` — current implementation
-- `docs/fixtures/` — target location for replay fixtures; HCI capture landed at `research/captures/plume_app_full_20261109.btsnoop` (~3231 records, gitignored, never committed)
+- `tests/fixtures/` — replay fixtures (one notification per line, hex); HCI capture landed at `research/captures/plume_app_full_20261109.btsnoop` (~3231 records, gitignored, never committed)
 - `docs/research/capture-analysis-2.md` — full capture analysis (direction, AUTH, session reconstruction, history, termination, spec)
 - `docs/handoffs/capture-analysis-2.md` — handoff for Reviewer/PM
 

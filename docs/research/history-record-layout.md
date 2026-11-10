@@ -1,6 +1,6 @@
 # Research R4 — Flow 2 history record layout
 
-**Status:** in-progress (research doc written; awaiting reviewer sign-off)  
+**Status:** done (reviewer signed off; open questions U1–U7 remain documented)  
 **Role:** Researcher  
 **Purpose:** Reverse-engineer the layout of the history records carried in the DATA notifications (handle 0x0028) captured from the official Plume app. All claims below are derived from the two app captures; no live hardware interaction was performed in this task. No MAC addresses or secret values appear in this document or in the fixtures.
 
