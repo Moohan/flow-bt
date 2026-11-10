@@ -89,7 +89,7 @@ the 0x6af1xxxx range).
 | Finding | Confidence | Basis |
 |---|---|---|
 | F1–F5 (stream, timestamps, type byte, float values, variable framing) | HIGH | Measured directly from the btsnoop capture; cross-checked against `capture-analysis-2.md`. |
-| H1–H3 (record frame, dominant 13-byte form, type = channel) | MEDIUM | Consistent with all 179 timestamped records, but `extra` bytes unverified and value units unknown. |
+| H1–H3 (record frame, dominant 13-byte form, type = channel) | MEDIUM | Consistent with all 179 type+timestamp scan hits (178 accepted records; one scan hit — stream offset 1834, rec_len=5, type 0x0d sitting in front of the NEXT record's timestamp — is a false positive correctly rejected because a record needs at least 9 bytes), but `extra` bytes unverified and value units unknown. |
 | H4 (end marker) | LOW | Single observation at stream end; capture-analysis explicitly unproven. |
 
 ## 5. Suggested next tasks (C3 / R4 follow-on)

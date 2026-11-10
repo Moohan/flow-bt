@@ -10,3 +10,8 @@ Checklist, grouped:
 Output: numbered findings in docs/handoffs/<task-id>.md under "Review",
 each tagged Critical/Warning/Suggestion. Set task back to in-progress if any
 Critical, else PM may mark done.
+
+Standing rule (see .clinerules/40-pm.md): after reviewer sign-off, the PM
+commits all task files with a descriptive message on `agent-harness`; a done
+task must never be left uncommitted. Never commit MACs, secrets, or
+research/captures/.
