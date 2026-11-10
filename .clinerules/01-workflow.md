@@ -24,6 +24,18 @@ Code: tests pass from fixtures only, `ruff check` + `mypy` clean.
 Research: reproducible script + recorded evidence + written findings.
 Every task additionally requires a reviewer pass (Critical findings must be fixed).
 
+## Dispatch protocol (single-chat reality)
+- James dispatches one Cline chat at a time with a task prompt.
+- Every dispatched prompt names the role to play. The FIRST action in any
+  session is to read .clinerules/00-project.md, 01-workflow.md, and the
+  named role file, then act strictly within that role.
+- If a task needs more than one role, finish the first role completely
+  (handoff written, task in-review) before switching, and do the reviewer
+  pass last, reading 30-reviewer.md at that point.
+- Do not re-explore the directory structure at session start: 00-project.md
+  describes it (src/flow_bt package, tests/ + tests/replay/, research/
+  scripts, research/captures/ gitignored evidence, docs/).
+
 ## Task completion integrity (HARD RULES — overrides any instruction to keep going)
 - Mark a task completed ONLY if ALL three are true:
   1. The teammate run for it finished with status completed.

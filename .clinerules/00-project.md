@@ -7,6 +7,18 @@ air-quality sensor over BLE, downloads its stored history, and parses it.
 - Python >=3.9, bleak>=0.22, pytest + pytest-asyncio, src layout (`src/flow_bt/`)
 - Package: flow-bt; CLI entry point `flow-bt` (`flow_bt.__main__:main`)
 
+## Runtime environment (this machine)
+- Windows 11, PowerShell. There is NO bash and NO Linux tooling: never use
+  2>/dev/null, &&, ls -la, or grep/sed pipelines in shell commands. Use
+  PowerShell: Get-ChildItem, Select-String, and ; instead of &&.
+- Repo: C:\Users\james\flow-bt. Python 3.14 on PATH. flow-bt installed
+  editable, so import flow_bt works from anywhere. bleak 3.0.2 (WinRT).
+- Bluetooth dongle attached to THIS PC: the Researcher runs real BLE scripts
+  here and captures real output. adb: D:\platform-tools\adb.exe.
+- Shell tool calls time out at 30 seconds: run long scripts via Start-Process
+  with output redirected into research/captures/, then poll for the process
+  to exit before reading results.
+
 ## Known protocol facts (see docs/research/protocol-hypotheses.md for the
 ## full current list — this section is only the stable core)
 - Service base: 30390000-4E55-4C10-9DCE-B654F35FDF99
