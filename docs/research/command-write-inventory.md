@@ -185,6 +185,50 @@ every `06` carries 4 parameter bytes. `03` elicits a `05 <LE-uint32>` indication
 
 Code must discover characteristics by UUID, never hardcode handles.
 
+### F5 — Stage 2a: `06` pagination cursor parameter pattern (all 91 values)
+
+Source: main capture session 2 download window (t=+23290→+23358 s), every
+5-byte `06 XX XX XX XX` WRITE_REQ to COMMAND 0x0025, in capture order
+(full list with timestamps: `research/captures/r10_stage2_dump.txt`).
+
+- 91 writes; all 4-byte parameter values are **distinct** and **non-monotonic**
+  (LE uint32; consecutive deltas range −3,400,608,226 to +3,549,615,789, no
+  repeated delta; values span the full 32-bit range, e.g. #00 `06 03 c4 a2
+  97`, #01 `06 9f 55 c5 46`, #02 `06 60 e7 ab c0`, …).
+- Timing: one `06` per ~0.59 s cycle (first at t=+23290.813s, last at
+  t=+23358.747s); each `06` is followed by a DATA burst within ~0.05–0.35 s.
+- Correlation checks: the parameter shows no relationship to elapsed time,
+  cumulative DATA byte offsets, cumulative notification count, or the `05`
+  countdown value at the same instant — it is full-range random-looking.
+
+**Conclusion:** the 4-byte parameter is an opaque device-side cursor/token.
+It cannot be synthesized by the PC, so the PC **must reuse `01 05 00`** (which
+the app re-sends every cycle) to keep the download going rather than
+attempting to generate `06` cursors. This is the basis for the C6 client
+behaviour: trigger with `01 05 00`, re-request on stall, end on silence.
+
+### F6 — Stage 2b: `05 <LE-uint32>` indication vs bytes/records delivered
+
+91 `05` COMMAND indications, approximately one per download cycle
+(full table with delivery state: `research/captures/r10_stage2_dump.txt`).
+
+- Values: min 13, max 717 — matches the R10 observation range. Final
+  indication `05 0f 00 00 00` = 15 at t=+23358.339s, exactly when
+  15 bytes / 1 notification remain; the final 15-byte DATA NTF follows at
+  t=+23358.736s, then silence.
+- Mid-download values bounce in a narrow band (514–717, e.g. 565, 514, 672,
+  527, 680 …) and equal **neither** `bytes_remaining` nor `count_remaining`
+  at the indication timestamp (exact matches: 1 of 91 against bytes
+  remaining, 0 of 91 against notifications remaining). Not monotonic.
+- The first `05` (t=+23290.463s, value 565) precedes any DATA delivery — it
+  is the response to the `03` status write, not a progress sample.
+
+**Conclusion:** the `05` indication is a device-side progress/status hint,
+not a precise countdown of bytes or records remaining. The download's
+end signal must remain a silence timeout after the final DATA chunk (existing
+state-machine behaviour), with `05` indications logged as corroborating
+evidence only. Nothing in `src/` implements `05` semantics as fact.
+
 ### Files
 - `research/btsnoop_r10_analysis.py`, `research/r10_timeline.py` — parsers
 - `research/captures/r10_btsnoop_hci_*_20261110_2044Z.log` — extracted btsnoop logs
