@@ -121,3 +121,75 @@ Ran `research/auth_replay_reordered.py` against real hardware (no phone sync; th
 This matches the capture finding that `06` alone yields only an ack (`01 06 00` in Nov 5 / `01 06 02` here), and confirms that reordering the subscription before the auth write does not enable history download. The per-session AUTH derivation remains the missing piece.
 
 
+## 9. Nov 10 bugreport btsnoop — R10 truncation check and write inventory
+
+**Source:** `research/captures/r10_btsnoop_hci_last_20261110_2044Z.log` and
+`..._hci_20261110_2044Z.log`, extracted from the bugreport zip
+`r10_bugreport_20261110_2044Z.zip` (taken ~2026-11-10 20:44 UTC while the Plume
+app was open; phone USB-connected). Parsed with `research/btsnoop_r10_analysis.py`
+(standard btsnoop: 20-byte file header, 24-byte BE record headers, HCI data
+starts directly with the type byte). Both files parse cleanly to EOF
+(6130 records / 308059 bytes and 905 records / 37950 bytes; data from record
+offset 44). Record-offset-44 parsing skips one torn leading record in each
+file. No MAC addresses are quoted here (placeholder `<addr>`); handle numbers
+are capture-local.
+
+### F1 — The window contains a real GATT connection + history download, not just scanning
+
+One established connection (handle 65; connection predates the capture window,
+so no LE Connection Complete event is captured) with MTU negotiated to 247
+(client) / 517 (server), twice (t≈+23191 s and t≈+23286 s relative to the
+first record). Two app sessions on that connection:
+
+- **Session 1 (t≈+23194 s):** subscribe to CCCDs (0x0029, 0x0026), 8-byte AUTH
+  write to 0x002C, ACTIVATE `02` — live stream only, **no history traffic**.
+- **Session 2 (t≈+23289→+23362 s):** same preamble, then `01 05 00` at t≈+23290.474 s
+  followed by the first DATA notification on 0x0028 at t≈+23290.562 s — **a full
+  history download: 265 DATA notifications / 43,912 bytes**, interleaved with
+  ACTIVATE `02` keep-alives and `05 <LE-uint32>` COMMAND indications whose value
+  counts down during the download (observed max 717, min 13; final `05 0f 00 00 00`
+  at t≈+23358.339 s), a final 15-byte DATA NTF at t≈+23358.736 s, then silence.
+  No disconnect captured in-window; interleaved `Disconnect Complete status=0x01`
+  events are concurrent scan/failed-connection noise (app was scanning per logcat).
+
+### F2 — Truncation check: NO truncated writes in this capture
+
+- AUTH writes to 0x002C: 3 observed, **all exactly 8 bytes** (session values
+  `[AUTH_RESP_S1]`, `[AUTH_RESP_S2]` from the `.last` file, plus a third 8-byte
+  value in the small `.log`) — contrast the Nov 9 btsnoop where the recorder
+  showed only 4 of 8 AUTH bytes.
+- COMMAND writes to 0x0025: 275 writes = 93× `02` (1 B), 91× `01 05 00` (3 B),
+  91× `06 XX XX XX XX` (5 B). **All complete; none truncated.** Every `06` has
+  distinct 4 parameter bytes (91 distinct values) — pagination cursors, not a
+  bare command.
+- In the small `.log` file (second app session on handle 64): same pattern,
+  AUTH 8 bytes, `06 d2 f4 2a 5f` complete.
+
+### F3 — Which command precedes DATA notifications
+
+`01 05 00` initiates history DATA (first NTF 0.09 s after the write). Thereafter
+each complete 5-byte `06 XX XX XX XX` write is followed by IND `01 06 00` and
+more DATA chunks — `06` paginates the download. Bare `0x06` is never observed;
+every `06` carries 4 parameter bytes. `03` elicits a `05 <LE-uint32>` indication
+(countdown/progress); `02` elicits the live-reading indication `01 02 00 ...`.
+
+### F4 — Handle mapping (this capture, identical to Nov 9)
+
+| characteristic | handle | notes |
+|---|---|---|
+| AUTH (`…0201`) | 0x002C | 8-byte per-session write |
+| COMMAND (`…0101`) | 0x0025 | write+indicate |
+| DATA (`…0102`) | 0x0028 | notify, 240-byte MTU-limited chunks |
+| DATA CCCD | 0x0029 | subscribe `01 00` |
+| COMMAND CCCD | 0x0026 | subscribe `02 00` |
+
+Code must discover characteristics by UUID, never hardcode handles.
+
+### Files
+- `research/btsnoop_r10_analysis.py`, `research/r10_timeline.py` — parsers
+- `research/captures/r10_btsnoop_hci_*_20261110_2044Z.log` — extracted btsnoop logs
+  (gitignored, never committed)
+- `research/captures/r10_btsnoop_analysis.txt`, `r10_event_timeline.txt` — full
+  decode dumps (gitignored)
+
+
