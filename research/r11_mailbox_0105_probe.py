@@ -156,71 +156,79 @@ async def run_variant(
     cap = Capture(variant, use_activate, capture_seconds)
     cap.log(f"=== Variant {variant}: {'ACTIVATE every 5s' if use_activate else 'no keep-alive'} ===")
     cap.log(f"{now_iso()} connecting to {address}")
+    client = BleakClient(address, timeout=CONNECT_TIMEOUT)
+    cmd_write_monotonic: float | None = None
     try:
-        async with BleakClient(address, timeout=CONNECT_TIMEOUT) as client:
-            cap.log(f"{now_iso()} connected; services={len(client.services)}")
+        await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT)
+        cap.log(f"{now_iso()} connected; services={len(client.services.services)}")
 
-            data_ch = characteristic_by_uuid(client, UUID_DATA)
-            cmd_ch = characteristic_by_uuid(client, UUID_COMMAND)
-            auth_ch = characteristic_by_uuid(client, UUID_AUTH)
-            if data_ch is None or cmd_ch is None or auth_ch is None:
-                cap.log("ERROR: could not discover all required characteristics")
-                return cap
+        data_ch = characteristic_by_uuid(client, UUID_DATA)
+        cmd_ch = characteristic_by_uuid(client, UUID_COMMAND)
+        auth_ch = characteristic_by_uuid(client, UUID_AUTH)
+        if data_ch is None or cmd_ch is None or auth_ch is None:
+            cap.log("ERROR: could not discover all required characteristics")
+            return cap
+        cap.log(
+            f"DATA handle={data_ch.handle} COMMAND handle={cmd_ch.handle} "
+            f"AUTH handle={auth_ch.handle}"
+        )
+
+        def on_data(sender, data: bytearray) -> None:
+            b = bytes(data)
+            cap.data_notifications.append((time.monotonic(), len(b), b))
+            cap.log(f"EVENT DATA NTF size={len(b)} hex={hex_bytes(b)}")
+
+        def on_command(sender, data: bytearray) -> None:
+            b = bytes(data)
+            cap.command_indications.append((time.monotonic(), b))
+            cap.log(f"EVENT CMD IND size={len(b)} hex={hex_bytes(b)}")
+
+        await client.start_notify(data_ch, on_data)
+        await client.start_notify(cmd_ch, on_command)
+        cap.log(f"{now_iso()} subscribed to DATA notify + COMMAND indicate")
+
+        # Read the AUTH mailbox and replay the exact value back.
+        mailbox_value: bytes | None = None
+        try:
+            mailbox_value = await client.read_gatt_char(auth_ch)
             cap.log(
-                f"DATA handle={data_ch.handle} COMMAND handle={cmd_ch.handle} "
-                f"AUTH handle={auth_ch.handle}"
+                f"{now_iso()} AUTH mailbox read: {len(mailbox_value)} bytes "
+                f"(value not logged - per-session secret)"
             )
+            await client.write_gatt_char(auth_ch, mailbox_value, response=True)
+            cap.log(
+                f"{now_iso()} AUTH mailbox value written back ({len(mailbox_value)} bytes)"
+            )
+        except Exception as exc:  # noqa: BLE001 (research script; never abort variant)
+            cap.log(f"ERROR: AUTH mailbox read/write failed: {type(exc).__name__}: {exc}")
 
-            def on_data(sender, data: bytearray) -> None:
-                b = bytes(data)
-                cap.data_notifications.append((time.monotonic(), len(b), b))
-                cap.log(f"EVENT DATA NTF size={len(b)} hex={hex_bytes(b)}")
+        # Trigger history download with the real fetch command.
+        await client.write_gatt_char(cmd_ch, FETCH_0105, response=True)
+        cmd_write_monotonic = time.monotonic()
+        cap.log(f"{now_iso()} 01 05 00 written to COMMAND")
 
-            def on_command(sender, data: bytearray) -> None:
-                b = bytes(data)
-                cap.command_indications.append((time.monotonic(), b))
-                cap.log(f"EVENT CMD IND size={len(b)} hex={hex_bytes(b)}")
+        # Capture window.
+        start = time.monotonic()
+        next_activate = start + ACTIVATE_PERIOD_SECONDS
+        while time.monotonic() - start < capture_seconds:
+            if use_activate and time.monotonic() >= next_activate:
+                try:
+                    await client.write_gatt_char(cmd_ch, ACTIVATE, response=True)
+                    cap.log(f"ACTIVATE 02 written at t={time.monotonic() - start:.1f}s")
+                except Exception as exc:  # noqa: BLE001 (keep capture alive)
+                    cap.log(f"ACTIVATE failed: {exc}")
+                next_activate += ACTIVATE_PERIOD_SECONDS
+            await asyncio.sleep(0.2)
 
-            await client.start_notify(data_ch, on_data)
-            await client.start_notify(cmd_ch, on_command)
-            cap.log(f"{now_iso()} subscribed to DATA notify + COMMAND indicate")
-
-            # Read the AUTH mailbox and replay the exact value back.
-            mailbox_value: bytes | None = None
-            try:
-                mailbox_value = await client.read_gatt_char(auth_ch)
-                cap.log(
-                    f"{now_iso()} AUTH mailbox read: {len(mailbox_value)} bytes "
-                    f"(value not logged - per-session secret)"
-                )
-                await client.write_gatt_char(auth_ch, mailbox_value, response=True)
-                cap.log(
-                    f"{now_iso()} AUTH mailbox value written back ({len(mailbox_value)} bytes)"
-                )
-            except Exception as exc:  # noqa: BLE001 (research script; never abort variant)
-                cap.log(f"ERROR: AUTH mailbox read/write failed: {type(exc).__name__}: {exc}")
-
-            # Trigger history download with the real fetch command.
-            await client.write_gatt_char(cmd_ch, FETCH_0105, response=True)
-            cmd_write_monotonic = time.monotonic()
-            cap.log(f"{now_iso()} 01 05 00 written to COMMAND")
-
-            # Capture window.
-            start = time.monotonic()
-            next_activate = start + ACTIVATE_PERIOD_SECONDS
-            while time.monotonic() - start < capture_seconds:
-                if use_activate and time.monotonic() >= next_activate:
-                    try:
-                        await client.write_gatt_char(cmd_ch, ACTIVATE, response=True)
-                        cap.log(f"ACTIVATE 02 written at t={time.monotonic() - start:.1f}s")
-                    except Exception as exc:  # noqa: BLE001 (keep capture alive)
-                        cap.log(f"ACTIVATE failed: {exc}")
-                    next_activate += ACTIVATE_PERIOD_SECONDS
-                await asyncio.sleep(0.2)
-
-            cap.log(f"{now_iso()} capture window complete")
+        cap.log(f"{now_iso()} capture window complete")
     except Exception as exc:  # noqa: BLE001 (research script; never abort variant B)
         cap.log(f"ERROR: variant failed with {type(exc).__name__}: {exc}")
+    finally:
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=20.0)
+            cap.log(f"{now_iso()} disconnected")
+        except Exception as exc:  # noqa: BLE001 (research script; never abort variant B)
+            cap.log(f"disconnect warning: {type(exc).__name__}: {exc}")
 
     # --- save run log (gitignored evidence; no MAC/secret bytes) ---
     LOG_DIR.mkdir(parents=True, exist_ok=True)
