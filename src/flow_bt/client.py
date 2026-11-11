@@ -66,7 +66,14 @@ class Flow2Client:
         self._history_complete = asyncio.Event()
         self._last_history_time: float | None = None
         self._history_timeout = 10.0  # seconds of silence before download complete
-        self._history_download_timeout = 60.0  # hard overall deadline for fetch_history
+        self._history_download_timeout = 120.0  # hard overall deadline (~68 s captured)
+        self._history_page_stall = 5.0  # silence before re-requesting the next page
+        self._history_page_reattempts = 3  # max CMD_FETCH_HISTORY re-requests
+        # Last COMMAND ``05 <LE-uint32>`` status indication value, if any.
+        # Observed in the R10 capture (min 13, max 717; final value equals the
+        # final chunk's byte count), but its exact semantics are undetermined,
+        # so it is logged only -- never used as a hard end signal.
+        self._last_status_indication: int | None = None
 
     async def connect(self) -> None:
         """Connect to the device and perform authentication.
@@ -189,10 +196,28 @@ class Flow2Client:
     async def fetch_history(self) -> None:
         """Trigger the device to dump its history data.
 
-        Sends the FETCH_HISTORY (0x06) trigger to the COMMAND characteristic
-        and waits for the download to complete (terminated by silence
-        timeout).  Reassembled history data is delivered via the data
-        callback registered with :meth:`start_stream`.
+        Uses the real command grammar recovered from the R10 bugreport capture
+        (docs/research/command-write-inventory.md section 9):
+
+        * ``CMD_FETCH_HISTORY`` (``01 05 00``) on the COMMAND characteristic
+          starts the history DATA stream; the device then pushes DATA
+          notifications in MTU-limited chunks (~240 bytes each).
+        * Pagination uses ``CMD_HISTORY_PAGE`` (``06 <4-byte cursor>``), but
+          the cursor is an opaque device-issued token that the PC cannot
+          synthesise (all 91 observed cursors are distinct and non-monotonic).
+          When the data flow stalls past :attr:`_history_page_stall`, the
+          client re-sends ``CMD_FETCH_HISTORY`` to request the next page --
+          mirroring the capture, where the app re-sends ``01 05 00`` every
+          cycle -- up to :attr:`_history_page_reattempts` times.
+        * ``05 <LE-uint32>`` COMMAND indications are progress/status hints
+          (captured values 13..717; the final value equals the final chunk's
+          byte count). Their exact semantics are undetermined, so they are
+          tracked and logged only -- the download end signal remains the
+          silence timeout after the last DATA chunk, bounded by the hard
+          overall deadline.
+
+        Reassembled history data is delivered via the data callback
+        registered with :meth:`start_stream`.
 
         Raises:
             NotConnectedError: If client is not connected
@@ -203,16 +228,20 @@ class Flow2Client:
         # Reset history download state
         self._history_buffer.clear()
         self._history_complete.clear()
+        self._last_status_indication = None
         self._last_history_time = time.monotonic()
         download_deadline = time.monotonic() + self._history_download_timeout
+        page_requests = 1
 
-        logger.info("Sending FETCH HISTORY command (0x06)...")
+        logger.info("Sending FETCH HISTORY command (01 05 00)...")
         await self.client.write_gatt_char(
             UUID_COMMAND, CMD_FETCH_HISTORY, response=True
         )
 
         # Wait for download to complete (silence-based termination), bounded
         # by a hard overall deadline so a silent device cannot block forever.
+        # On a data-flow stall, re-request the next page with CMD_FETCH_HISTORY
+        # (pagination cursors cannot be synthesised by the client).
         while not self._history_complete.is_set():
             if not self.client or not self.client.is_connected:
                 logger.info("History download aborted: device disconnected")
@@ -226,16 +255,39 @@ class Flow2Client:
                 )
                 self._history_complete.set()
                 break
-            await asyncio.sleep(0.5)
+            now = time.monotonic()
             if self._last_history_time is not None:
-                elapsed = time.monotonic() - self._last_history_time
-                if elapsed > self._history_timeout:
+                silence = now - self._last_history_time
+                if silence > self._history_timeout:
                     logger.info(
                         f"History download complete: "
                         f"{len(self._history_buffer)} bytes "
-                        f"after {elapsed:.1f}s silence"
+                        f"after {silence:.1f}s silence"
                     )
                     self._history_complete.set()
+                    break
+                if (
+                    silence > self._history_page_stall
+                    and page_requests < self._history_page_reattempts
+                ):
+                    logger.info(
+                        f"History data stalled for {silence:.1f}s: "
+                        f"re-requesting next page (attempt {page_requests + 1})"
+                    )
+                    await self.client.write_gatt_char(
+                        UUID_COMMAND, CMD_FETCH_HISTORY, response=True
+                    )
+                    page_requests += 1
+                    # Do not reset _last_history_time here: genuine data flow
+                    # updates it via the notification handler, so the silence
+                    # end signal still fires on a real stall.
+            await asyncio.sleep(0.5)
+
+        if self._last_status_indication is not None:
+            logger.info(
+                "History download finished; last COMMAND status indication: %d",
+                self._last_status_indication,
+            )
 
         # Deliver reassembled history data via callback
         history_data = bytes(self._history_buffer)
@@ -308,7 +360,18 @@ class Flow2Client:
             if self._data_callback:
                 self._data_callback("live", pm_value)
             return
-        logger.debug(f"COMMAND indication: {data_bytes.hex()}")
+        # Track ``05 <LE-uint32>`` status indications (progress hint; see
+        # fetch_history docstring -- semantics undetermined, logged only).
+        if len(data_bytes) >= 5 and data_bytes[0] == 0x05:
+            self._last_status_indication = int.from_bytes(
+                data_bytes[1:5], "little"
+            )
+            logger.debug(
+                f"COMMAND status indication: {data_bytes.hex()} "
+                f"(LE-uint32={self._last_status_indication})"
+            )
+        else:
+            logger.debug(f"COMMAND indication: {data_bytes.hex()}")
 
     async def _keep_alive_loop(self) -> None:
         """Send activation command periodically to keep stream alive."""

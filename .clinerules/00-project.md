@@ -23,7 +23,7 @@ air-quality sensor over BLE, downloads its stored history, and parses it.
 ## full current list — this section is only the stable core)
 - Service base: 30390000-4E55-4C10-9DCE-B654F35FDF99
   - AUTH `…0201`, COMMAND `…0101`, DATA `…0102` (notify)
-- ACTIVATE = 0x02 (keep-alive every 5 s); FETCH_HISTORY = bare 0x06 to COMMAND
+- ACTIVATE = 0x02 (keep-alive every 5 s); FETCH_HISTORY = 01 05 00 to COMMAND (fetch initiator); pagination = 06 <4-byte opaque cursor> (cursor is device-issued, cannot be synthesised — see docs/research/command-write-inventory.md)
 - Live packet: 7 bytes `01 02 00 XX XX 00 00` on the COMMAND indication
   channel; PM2.5 = uint16 LE at offset 3 / 1000
 - Auth: static AUTH_KEY in constants.py; per-session auth behaviour is an

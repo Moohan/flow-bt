@@ -57,7 +57,7 @@ async def read_history(address: str, out: str) -> None:
     """Download history from a device and write it to CSV or JSON.
 
     Connects, authenticates, subscribes to DATA + COMMAND, triggers a history
-    download (0x06 FETCH_HISTORY), waits for silence-based termination, then
+    download (01 05 00 FETCH_HISTORY), waits for silence-based termination, then
     parses the reassembled history stream into :class:`HistoryRecord`s and
     writes them to *out* (``.csv`` or ``.json``).
 

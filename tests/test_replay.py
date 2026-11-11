@@ -348,8 +348,12 @@ async def test_replay_empty_stream_no_callbacks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fetch_history_uses_0x06_trigger() -> None:
-    """fetch_history writes 0x06 (not the old 01 05 00) to COMMAND."""
+async def test_fetch_history_writes_010500_trigger() -> None:
+    """fetch_history writes 01 05 00 (not the old bare 0x06) to COMMAND.
+
+    The bare 0x06 is never observed on the wire (R10 capture: every 06 write
+    carries 4 opaque parameter bytes); the fetch initiator is 01 05 00.
+    """
     replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
     client = Flow2Client("AA:BB:CC:DD:EE:FF")
 
@@ -360,8 +364,83 @@ async def test_fetch_history_uses_0x06_trigger() -> None:
     await replay.disconnect()
 
     cmd_writes = [w for w in replay.writes if w[0] == UUID_COMMAND]
-    assert any(w[1] == bytes([0x06]) for w in cmd_writes)
-    assert not any(w[1] == bytes.fromhex("010500") for w in cmd_writes)
+    assert any(w[1] == CMD_FETCH_HISTORY for w in cmd_writes)
+    assert not any(w[1] == bytes([0x06]) for w in cmd_writes)
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_reassembles_r10_history_stream() -> None:
+    """End-to-end replay of the real R10 history download.
+
+    The fixture holds 265 DATA notifications / 43,912 bytes captured from a
+    genuine history download (research/captures/r10_...; gitignored source),
+    preceded by a 01 05 00 COMMAND write. fetch_history must reassemble the
+    stream and deliver it whole, and must write CMD_FETCH_HISTORY.
+    """
+    fd: FixtureData = load_fixture(_fixture("history_r10_20261110_2044Z.hex"))
+    assert fd.total_notifications == 265
+    assert sum(len(n.data) for n in fd.notifications) == 43912
+    assert any(cw.data == CMD_FETCH_HISTORY for cw in fd.command_writes)
+
+    expected = b"".join(n.data for n in fd.notifications)
+    # The reassembly buffer only accumulates history-sized chunks (> 20 bytes;
+    # undersized packets are delivered raw via the callback, never buffered --
+    # see the C2 undersized-packet test). The fixture ends with a 13- and a
+    # 15-byte packet, so the buffered total is 43 912 - 28 = 43 884 bytes.
+    buffered = b"".join(n.data for n in fd.notifications if len(n.data) > 20)
+    received: list[tuple[str, object]] = []
+
+    def on_data(msg_type: str, payload: object) -> None:
+        if msg_type == "history":
+            received.append((msg_type, payload))
+
+    # Notifications are injected during fetch_history (not pre-loaded) because
+    # fetch_history clears the reassembly buffer at start; injecting live lets
+    # the buffer accumulate the real stream. Injection starts only after the
+    # fetch write is observed, which happens after the buffer clear, so no
+    # delivered chunk can be wiped.
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[])
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_timeout = 0.1  # short timeout for test
+
+    async def inject_stream() -> None:
+        deadline = time.monotonic() + 5.0
+        while not any(
+            w[0] == UUID_COMMAND and w[1] == CMD_FETCH_HISTORY
+            for w in replay.writes
+        ):
+            if time.monotonic() > deadline:
+                raise AssertionError("fetch write never issued")
+            await asyncio.sleep(0.005)
+        for n in fd.notifications:
+            replay.inject_notification(n.data)
+            await asyncio.sleep(0.01)  # pace below the silence timeout
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(on_data)
+        await asyncio.gather(client.fetch_history(), inject_stream())
+
+    # Let the notify loop drain any injected tail into the buffer (it can
+    # arrive after fetch_history's silence-based completion).
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and len(client._history_buffer) < len(buffered):
+        await asyncio.sleep(0.05)
+
+    await replay.disconnect()
+
+    assert len(client._history_buffer) == len(buffered)  # 43 884
+    assert bytes(client._history_buffer) == buffered
+    assert any(
+        p == buffered for _, p in received if isinstance(p, bytes)
+    ), "reassembled buffer not delivered via callback"
+    # Per-chunk callback payloads are the MTU-limited notification bytes
+    # (<= 240 bytes each); the final reassembled-buffer delivery is much
+    # larger, so length-filter to concatenate only the per-chunk pieces.
+    chunks = b"".join(p for _, p in received if isinstance(p, bytes) and len(p) <= 240)
+    assert chunks == expected
+    cmd_writes = [w for w in replay.writes if w[0] == UUID_COMMAND]
+    assert any(w[1] == CMD_FETCH_HISTORY for w in cmd_writes)
 
 
 @pytest.mark.asyncio
@@ -438,7 +517,7 @@ async def test_fetch_history_delivers_reassembled_data() -> None:
         await client.connect()
         await client.start_stream(on_data)
 
-        # fetch_history sends 0x06, then waits for silence timeout
+        # fetch_history sends 01 05 00, then waits for silence timeout
         await client.fetch_history()
 
     await replay.disconnect()
