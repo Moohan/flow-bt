@@ -124,3 +124,90 @@ Extrapolating bytes 0–1 at 1 Hz from 12:42:33 (4088) to cycle 1 at 13:42:04 (3
 - `research/captures/auth_analysis.txt` — script output
 - `research/captures/auth_auto_20261110_134009Z.csv` / `.log` — source evidence (gitignored)
 - `docs/research/auth-read-analysis.md`, `docs/research/auth_structure_analysis.md` — prior context
+
+## 6. Stage 2 — Consolidated AUTH value structure (Nov 9–11, per r12_task.md)
+
+**Role:** PM (analysis only; no new hardware interaction for this part). **Rule:** byte-level observations only from files on disk; no MACs; auth value bytes appear only as structure examples.
+
+### 6.1 Consolidated AUTH values across all sources
+
+| Source | Date | Timestamp | Full 8-byte value | Bytes 0-1 | Bytes 2-3 | Bytes 4-5 | Bytes 6-7 |
+|---|---|---|---|---|---|---|---|
+| R7 auto-harvest cycle 1 | Nov 10 | 2026-11-10T13:42:04Z | `c7 1e f3 6a ce 15 ef 02` | `c7 1e` (7879) | `f3 6a` | `ce 15` | `ef 02` (751) |
+| R7 auto-harvest cycle 24 | Nov 10 | 2026-11-10T14:15:55Z | `ba 26 f3 6a 3e 26 0e 03` | `ba 26` (9914) | `f3 6a` | `3e 26` | `0e 03` (782) |
+| R10 btsnoop write 1 | Nov 10 | capture t=+23194.477s (≈20:42:56Z) | `6e 81 f3 6a 25 75 70 04` | `81 6e` (33134) | `f3 6a` | `25 75` | `70 04` |
+| R10 btsnoop write 2 | Nov 10 | capture t=+23289.884s (≈20:44:32Z) | `ce 81 f3 6a c7 e9 71 04` | `81 ce` (33230) | `f3 6a` | `c7 e9` | `71 04` |
+| Nov 9 capture session 1 | Nov 9 | record #01903, t=1634.867s | `3f c2 f1 6a ? ? ? ?` | `3f c2` | `f1 6a` | ? (truncated) | ? (truncated) |
+| Nov 9 capture session 2 | Nov 9 | record #02742, t=1831.872s | `05 c3 f1 6a ? ? ? ?` | `05 c3` | `f1 6a` | ? (truncated) | ? (truncated) |
+| R11 probe (Nov 11) | Nov 11 | 14:56 / 14:57 | not logged in R11 logs; Stage 3 logged `42 8b f4 6a 48 7b 58 03` at 15:53:20Z (§6.3) | `8b 42` (35650) | `f4 6a` | `48 7b` | `03 58` (856) |
+
+Notes: R10 btsnoop task text mentions 3 AUTH values; exactly **2** AUTH writes to handle 0x002C are present on disk (verified in `r10_btsnoop_analysis.txt` and `r10_event_timeline.txt`). R10 AUTH writes are immediately followed by COMMAND writes `02`, `03`, then `01 05 00`, after which DATA flows — the app's successful history sequence is `AUTH → 02 → 03 → 010500 → DATA`. Nov 9 bytes 4-7 are unrecoverable (recorder truncated the last 4 value bytes of each AUTH Write Req — `docs/research/auth_structure_analysis.md`). R11 probe logs deliberately withhold the mailbox value, so Nov 11 bytes cannot be directly observed.
+
+### 6.2 Task (a) — Verify bytes 0-1 = (unix_seconds - 1794310242) mod 65536
+
+**Verified.** Linear fit of bytes 0-1 vs epoch seconds over the 12 successful R7 cycles:
+- Slope = **1.0009 counts/sec** (task hypothesis: ~1.0008; confirmed ≈ 1.0)
+- Pearson r = **1.0000**
+- Intercept implies T0 = -intercept/slope = **1794310242 = 2026-11-10T11:30:42Z**
+
+Cross-check against per-cycle prediction `(unix - T0) mod 65536`: residuals are within **−8 to +6 seconds** across all 12 cycles (e.g. cycle 1 actual `0x1ec7` vs predicted `0x1eca`, resid −3; cycle 24 actual `0x26ba` vs predicted `0x26b9`, resid +1). The small one-sided lag (actual slightly behind prediction) is consistent with the mailbox holding an **app-written snapshot** taken at sync, read by the PC a few seconds later — not a continuously-ticked device counter.
+
+R10 btsnoop confirms the same origin: write 1 `0x816e` (33134) = T0 + 33134 s = 2026-11-10T20:42:56Z; write 2 `0x81ce` (33230) = T0 + 33230 s = 2026-11-10T20:44:32Z. The 96-count delta over ~96 s capture-relative time is ≈ 1 Hz.
+
+**Conclusion:** bytes 0-1 = (unix_seconds − 1794310242) mod 65536, a 1 Hz seconds-since-T0 counter. Hypothesis confirmed; T0 stable at 2026-11-10T11:30:42Z.
+
+### 6.3 Task (b) — CRITICAL: static mailbox vs ticked counter (Nov 11) — RESOLVED: STATIC
+
+**Now directly observed** via the Stage 3 fresh-sync probe, which logged the mailbox value (gitignored capture only, `research/captures/r12_stage3/auth_mailbox_20261111_155450Z.txt`) immediately after a fresh app sync:
+
+| Field | Observed (Nov 11, 15:53:20 UTC) |
+|---|---|
+| Full mailbox | `42 8b f4 6a 48 7b 58 03` |
+| Bytes 0-1 | `8b 42` = 35650 |
+| Bytes 2-3 | `f4 6a` |
+| Bytes 4-5 | `48 7b` |
+| Bytes 6-7 | `03 58` = 856 |
+
+Comparison at probe time (15:53:20Z, unix = 1794412400):
+- **Ticked/current** (device maintains counter = unix − T0): `(1794412400 − 1794310242) mod 65536 = 102158 mod 65536 = 36622 = 0x8f26`
+- **Static** (device holds last app-written value): observed `0x8b42` = 35650
+
+The observed value (35650) equals the counter at ~15:37Z — exactly when the app wrote it during the phone sync — and is **972 counts (~16 min) behind the current counter (36622)** because the counter wrapped at 2026-11-11T05:42:58Z and the device holds the app-written snapshot without ticking.
+
+**Verdict: STATIC mailbox CONFIRMED.** The device holds the last app-written value; it does NOT tick the counter independently. R7's 0–8 s read lag, R10's app-writes-current-counter-at-sync, F5's non-monotonic bytes 6-7 across syncs, and now the direct Nov 11 observation all agree.
+
+**Why the probe was silent:** the PC read a stale static value (0x8b42, ~16 min behind), replayed it, then wrote `01 05 00` while the device's current counter was 0x8f26. The stale replayed value fails freshness → no DATA. Replaying the mailbox value is insufficient; the PC would need to write a **current** counter value and the full per-session AUTH bytes (including non-time-derived bytes 4-5 nonce and 6-7 counter), which it cannot forge.
+
+### 6.4 Task (c) — Nov 11 bytes 2-3
+
+- Nov 9: **`f1 6a`** (both capture sessions, `auth_structure_analysis.md`)
+- Nov 10: **`f3 6a`** (R7 CSV all cycles; R10 btsnoop both writes)
+- Nov 11: **`f4 6a`** (observed in Stage 3 logged mailbox `auth_mailbox_20261111_155450Z.txt`)
+
+Confirmed: bytes 2-3 are constant within a day and differ between days (f1 → f3 → f4). The day-constant is now observed for all three days; it is **not** a steady +2/day (f1→f3 is +2, f3→f4 is +1), so its exact increment rule is unknown, but it is clearly a per-day (or per-session-epoch) identifier that rolls over between days.
+
+### 6.5 Task (d) — bytes 6-7 rate across days
+
+- Nov 10 (R7): 751 → 782 over 2031 s = **0.01526 counts/sec ≈ 1 count per 66 s**, monotonic within the day.
+- Nov 9: bytes 6-7 unrecoverable (recorder truncation).
+- Nov 11: **`03 58` = 856** at 15:53:20Z (observed in Stage 3 logged mailbox).
+
+**Cross-day:** a rate cannot be determined from a single Nov 11 point plus the Nov 10 range, and Nov 9 bytes 6-7 are unrecoverable. Within a single day (Nov 10) the rate is ~1 per 66 s, but bytes 6-7 are **not monotonic across app syncs** (F5: hardware-probe mailbox 757 at 12:42 vs auto-harvest 751 at 13:42 — lower later in the day), so the mailbox is reset/rewritten by the app at sync rather than running as a single device-wide counter. The rate driver of bytes 6-7 remains unknown.
+
+### 6.6 Summary of measured vs unknown
+
+**Measured:**
+- Bytes 0-1: (unix − 1794310242) mod 65536, slope 1.0009 ≈ 1 Hz, r = 1.0000, T0 = 2026-11-10T11:30:42Z.
+- Bytes 2-3: `f1 6a` (Nov 9), `f3 6a` (Nov 10); constant within a day, differs between days.
+- Bytes 4-5: differ every session, no pattern (candidate per-session nonce).
+- Bytes 6-7: ~1 count per 66 s on Nov 10, monotonic within a day.
+
+**Observed (Nov 11, from Stage 3 logged mailbox `auth_mailbox_20261111_155450Z.txt`):**
+- Full mailbox `42 8b f4 6a 48 7b 58 03` at 15:53:20Z: bytes 0-1 = `8b 42` (35650), bytes 2-3 = `f4 6a`, bytes 4-5 = `48 7b`, bytes 6-7 = `03 58` (856).
+- Static vs ticked: **RESOLVED — static** (device holds last app-written value, does not tick independently).
+- Bytes 2-3 day-constant: `f1 6a` (Nov 9) → `f3 6a` (Nov 10) → `f4 6a` (Nov 11).
+- Bytes 6-7 Nov 11 single point: `03 58` = 856 (rate still undeterminable from one point).
+
+**Still unknown:**
+- Origin/meaning of bytes 2-3 day-constant and bytes 4-5 (per-session nonce) / 6-7 (slow counter).
+- Full AUTH derivation: bytes 4-5 nonce and 6-7 counter are NOT time-forgeable from the PC side; the app/device derives them. This is the sole remaining blocker for PC-side history download → motivates Stage 4 APK analysis.
