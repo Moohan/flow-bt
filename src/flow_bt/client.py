@@ -9,7 +9,7 @@ from typing import Callable, Union
 from bleak import BleakClient
 
 from .constants import (
-    AUTH_KEY,
+    build_auth_payload,
     CMD_ACTIVATE,
     CMD_FETCH_HISTORY,
     LIVE_DATA_PACKET_SIZE,
@@ -88,10 +88,26 @@ class Flow2Client:
             await self.client.connect()
             logger.info("Connected.")
 
-            # Authenticate
-            logger.info("Writing authentication key...")
-            await self.client.write_gatt_char(UUID_AUTH, AUTH_KEY, response=True)
-            logger.info("Authentication successful.")
+            # Authenticate with a fresh time-payload AUTH value (R13 model).
+            # Sample the clock once so both AUTH fields refer to the same
+            # instant; the ms field is derived from that same sample, so the
+            # device-side invariant ms_today // 1000 == unix % 86400 holds.
+            logger.info("Writing time-payload AUTH...")
+            auth_payload = build_auth_payload(int(time.time()))
+            await self.client.write_gatt_char(
+                UUID_AUTH, auth_payload, response=True
+            )
+            logger.info("AUTH written (%d bytes).", len(auth_payload))
+
+            # Preamble: 0x02 then 0x03 on COMMAND, per the proven R13 sequence
+            # (AUTH -> 02 -> 03 -> 01 05 00). Nothing blocks waiting for the
+            # 0x05 indication -- it is logged only if seen (see fetch_history).
+            await self.client.write_gatt_char(
+                UUID_COMMAND, CMD_ACTIVATE, response=True
+            )
+            await self.client.write_gatt_char(
+                UUID_COMMAND, bytes([0x03]), response=True
+            )
 
         except Exception as e:
             logger.error(f"Connection failed: {e}")

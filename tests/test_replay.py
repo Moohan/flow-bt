@@ -19,8 +19,10 @@ import pytest
 
 from flow_bt.client import Flow2Client
 from flow_bt.constants import (
+    build_auth_payload,
     CMD_FETCH_HISTORY,
     LIVE_DATA_PACKET_SIZE,
+    UUID_AUTH,
     UUID_COMMAND,
     UUID_DATA,
 )
@@ -307,19 +309,30 @@ async def test_flow2client_fetch_history_writes_command() -> None:
 
 
 @pytest.mark.asyncio
-async def test_flow2client_replay_auth_key_written() -> None:
-    """The AUTH_KEY is written to the AUTH characteristic on connect."""
+async def test_flow2client_replay_auth_time_payload_written() -> None:
+    """A fresh time-payload AUTH value replaces the static AUTH_KEY on connect.
+
+    The payload is written to AUTH as a Write Request (response=True): 8 bytes
+    whose two uint32 LE fields (unix seconds, ms since UTC midnight) satisfy
+    the time invariant (see docs/handoffs/R13.md).
+    """
     replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
     client = Flow2Client("AA:BB:CC:DD:EE:FF")
 
-    from flow_bt.constants import AUTH_KEY
+    fixed_now = 1794481341.0  # 2026-11-12T11:02:21Z (R13 V1 clock sample)
+    expected_payload = build_auth_payload(1794481341)
 
-    with patch("flow_bt.client.BleakClient", return_value=replay):
+    with patch(
+        "flow_bt.client.time.time", return_value=fixed_now
+    ), patch("flow_bt.client.BleakClient", return_value=replay):
         await client.connect()
 
     await replay.disconnect()
 
-    assert any(w[1] == AUTH_KEY for w in replay.writes)
+    auth_writes = [w for w in replay.writes if w[0] == UUID_AUTH]
+    assert len(auth_writes) == 1
+    assert auth_writes[0][1] == expected_payload
+    assert auth_writes[0][2] is True  # Write Request
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,8 @@
 """Protocol constants for Flow 2 BLE communication."""
 
+from __future__ import annotations
+
+import struct
 from typing import Final
 
 # Characteristic UUIDs
@@ -9,7 +12,37 @@ UUID_DATA: Final[str] = "30390102-4E55-4C10-9DCE-B654F35FDF99"
 UUID_BATTERY: Final[str] = "00002a19-0000-1000-8000-00805f9b34fb"
 
 # Authentication
+# NOTE: AUTH_KEY (static 8-byte value) is obsolete -- the device expects a
+# fresh time-payload AUTH value on each connection. See docs/handoffs/R13.md
+# and docs/research/auth-value-structure.md for the time-sync model, and
+# build_auth_payload() below for the constructor.
 AUTH_KEY: Final[bytes] = bytes([0xA5, 0x97, 0x14, 0x69, 0x30, 0xB0, 0x13, 0x03])
+
+
+def build_auth_payload(unix_seconds: int) -> bytes:
+    """Build the 8-byte time-payload AUTH value for the Flow 2.
+
+    Layout (research R13, verified on real hardware -- see
+    docs/handoffs/R13.md and docs/research/auth-value-structure.md):
+
+      * Bytes 0-3: ``unix_seconds``, uint32 little-endian.
+      * Bytes 4-7: ``ms_since_UTC_midnight``, uint32 little-endian,
+        derived as ``int((unix_seconds % 86400) * 1000)`` from the same
+        clock sample as ``unix_seconds``.
+
+    Invariant (holds for every verified sample)::
+
+        ms_today // 1000 == unix_seconds % 86400
+
+    Args:
+        unix_seconds: Unix epoch seconds (UTC) to embed in the payload.
+
+    Returns:
+        8-byte AUTH payload ready to write to the AUTH characteristic as a
+        Write Request.
+    """
+    ms_today = int((unix_seconds % 86400) * 1000)
+    return struct.pack("<II", unix_seconds, ms_today)
 
 # Commands
 CMD_ACTIVATE: Final[bytes] = bytes([0x02])

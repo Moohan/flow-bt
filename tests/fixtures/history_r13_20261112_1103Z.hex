@@ -1,0 +1,13 @@
+# History download from the R13 V1 positive control (real Flow 2 hardware).
+# Source: research/captures/r13_V1_fixture_20261112_110337Z.hex (gitignored research capture).
+# 3 DATA notifications on the DATA characteristic: 244 / 244 / 52 bytes
+# (540 bytes total, 244-byte MTU chunks). Record bytes only -- each line holds
+# exactly one notification payload; no MAC addresses or secret values stored.
+# One notification per line: [ISO8601 timestamp] <size_decimal> <hex payload>
+# Per-notification timestamps were not recorded separately; all three use the
+# capture-window start from the source filename (2026-11-12T11:03:37Z).
+--- NOTIFICATIONS ---
+
+[2026-11-12T11:03:37Z] 244 02 ea 91 f5 6a 00 00 1d 43 01 04 01 01 14 45 07 ea 91 f5 6a 00 18 3f 46 00 05 00 00 0d ea 91 f5 6a 00 00 80 3f 03 03 00 00 03 ea 91 f5 6a 00 00 00 40 03 03 00 00 04 ea 91 f5 6a 99 77 ff 41 03 03 00 24 b9 b2 a0 7e 60 49 2f 1c 11 0a 06 03 02 01 02 02 01 01 00 01 01 01 00 00 01 01 00 01 00 00 00 00 00 00 01 02 01 9e 92 f5 6a 60 99 9e 40 01 04 02 06 00 80 4e 44 5f c3 d7 41 cd cc cc 3e 00 80 30 44 00 00 80 3f 28 4e 31 40 02 9e 92 f5 6a 00 00 1f 43 01 04 00 00 0d 9e 92 f5 6a 00 00 80 3f 03 03 00 00 03 9e 92 f5 6a 00 00 00 40 03 03 00 00 04 9e 92 f5 6a 00 00 40 40 03 03 00 00 01 da 92 f5 6a 60 99 9e 40 01 04 02 06 00 80 4e 44 5f c3 d7 41 cd cc cc 3e 00 80 30 44 00 00 80 3f 28 4e 31 40 02 da 92 f5 6a 00 00 1f 43 01 04 01 01 0f 45
+[2026-11-12T11:03:37Z] 244 07 da 92 f5 6a 00 bc 40 46 00 05 00 00 0d da 92 f5 6a 00 00 80 3f 03 03 00 00 03 da 92 f5 6a 00 00 00 40 03 03 00 00 04 da 92 f5 6a b9 a7 e7 41 03 03 00 24 b9 b4 9b 79 5f 48 2d 1b 0f 07 04 02 02 03 03 01 00 01 01 01 01 01 01 01 01 01 01 00 00 00 00 00 00 00 00 02 06 07 93 f5 6a 00 00 30 42 05 02 00 02 01 00 08 da 92 f5 6a 00 00 c8 42 05 04 00 00 01 16 93 f5 6a 20 18 b2 40 01 04 02 06 00 80 4e 44 2b 90 d8 41 cd cc cc 3e 00 80 30 44 00 00 80 3f 28 4e 31 40 02 16 93 f5 6a 00 00 19 43 01 04 00 00 0d 16 93 f5 6a 00 00 80 3f 03 03 00 00 03 16 93 f5 6a 00 00 00 40 03 03 00 00 04 16 93 f5 6a eb e4 28 41 03 03 00 00 01 52 93 f5 6a 20 18 b2 40 01 04 02 06 00 80 4e 44 2b 90 d8 41 cd cc cc 3e 00 80 30 44 00 00 80 3f 28 4e 31 40 02 52
+[2026-11-12T11:03:37Z] 52 93 f5 6a 00 00 1f 43 01 04 01 01 0e 45 07 52 93 f5 6a 00 a6 42 46 00 05 00 00 0d 52 93 f5 6a 00 00 80 3f 03 03 00 00 03 52 93 f5 6a 00 00 00 40 03 03 00 00

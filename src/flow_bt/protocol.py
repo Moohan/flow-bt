@@ -39,11 +39,14 @@ HISTORY_RECORD_TYPES: frozenset[int] = frozenset(
     {0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0D}
 )
 
-# Plausible Unix-epoch window for Flow 2 history records (November 2026,
-# 0x6af1xxxx). Used to distinguish real record starts from byte sequences that
-# merely look like a timestamp inside a record's ``extra`` field.
+# Plausible Unix-epoch window for Flow 2 history records (November 2026).
+# The R4 (Nov 9) capture used 0x6af1xxxx timestamps; the R13 positive control
+# (Nov 12) extended observed timestamps into 0x6af5xxxx, so the window covers
+# 0x6af1xxxx through 0x6af5xxxx. Used to distinguish real record starts from
+# byte sequences that merely look like a timestamp inside a record's
+# ``extra`` field.
 HISTORY_TS_LO: int = 0x6AF10000
-HISTORY_TS_HI: int = 0x6AF20000
+HISTORY_TS_HI: int = 0x6AF60000
 
 RECORD_HEADER_SIZE: int = 9  # type(1) + timestamp(4) + value(4)
 

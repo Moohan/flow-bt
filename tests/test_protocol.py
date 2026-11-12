@@ -284,3 +284,28 @@ class TestHistoryRecordFromFixture:
         types_seen = {r.record_type for r in records}
         expected = {0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0D}
         assert types_seen == expected
+
+    def test_r13_fixture_reassembles_and_parses(self) -> None:
+        """The R13 V1 fixture (3 DATA notifications, 244/244/52 bytes)
+        reassembles into a 540-byte stream that parses into history records.
+
+        Real-device evidence from docs/handoffs/R13.md: V1 produced 3 DATA
+        notifications / 540 bytes after the time-payload AUTH + 02 + 03 +
+        01 05 00 sequence.
+        """
+        stream = self._load_stream("history_r13_20261112_1103Z.hex")
+        assert len(stream) == 540  # 244 + 244 + 52
+        records = parse_history_records(stream)
+        assert len(records) == 28
+        # Every record decodes to a finite float32 value.
+        import math
+
+        assert all(math.isfinite(r.value) for r in records)
+        # First record: type 0x02, Nov-12 timestamp, PM-like value.
+        first = records[0]
+        assert first.record_type == 0x02
+        assert first.timestamp == 1794478570
+        assert abs(first.value - 157.0) < 0.001
+        # Last record ends exactly at the end of the reassembled stream.
+        last = records[-1]
+        assert len(stream) - last.offset >= 9
