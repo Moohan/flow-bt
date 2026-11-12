@@ -60,6 +60,10 @@ class Flow2Client:
         self.is_streaming = False
         self._keep_alive_task: asyncio.Task[None] | None = None
         self._data_callback: DataCallback | None = None
+        # DATA notify + COMMAND indicate are subscribed (CCCD configured) so
+        # that Write-With-Response to the COMMAND characteristic is accepted.
+        # Renewed on every connect; reset on disconnect.
+        self._subscribed: bool = False
 
         # History download state
         self._history_buffer = bytearray()
@@ -87,6 +91,20 @@ class Flow2Client:
             self.client = BleakClient(self.address, timeout=20.0)
             await self.client.connect()
             logger.info("Connected.")
+
+            # Subscribe before writing: the COMMAND characteristic (indicate)
+            # rejects Write-With-Response with ATT 0xFD
+            # ("CCCD Improperly Configured") until notifications are enabled --
+            # the proven R13 sequence subscribes first, then writes AUTH/02/03.
+            logger.info("Subscribing to data notifications...")
+            await self.client.start_notify(
+                UUID_DATA, self._notification_handler  # type: ignore[arg-type]
+            )
+            logger.info("Subscribing to command indications...")
+            await self.client.start_notify(
+                UUID_COMMAND, self._command_handler  # type: ignore[arg-type]
+            )
+            self._subscribed = True
 
             # Authenticate with a fresh time-payload AUTH value (R13 model).
             # Sample the clock once so both AUTH fields refer to the same
@@ -129,6 +147,8 @@ class Flow2Client:
             await self.client.disconnect()
             logger.info("Disconnected.")
 
+        self._subscribed = False
+
     async def read_battery(self) -> int | None:
         """Read the battery level from the device.
 
@@ -168,11 +188,19 @@ class Flow2Client:
         self._data_callback = callback
         self.is_streaming = True
 
-        logger.info("Subscribing to data notifications...")
-        await self.client.start_notify(UUID_DATA, self._notification_handler)  # type: ignore[arg-type]
-
-        logger.info("Subscribing to command indications...")
-        await self.client.start_notify(UUID_COMMAND, self._command_handler)  # type: ignore[arg-type]
+        # Subscribe if connect() has not already done so (connect() subscribes
+        # before the AUTH/02/03 writes; subscriptions are renewed on every
+        # connect and reset on disconnect).
+        if not self._subscribed:
+            logger.info("Subscribing to data notifications...")
+            await self.client.start_notify(
+                UUID_DATA, self._notification_handler  # type: ignore[arg-type]
+            )
+            logger.info("Subscribing to command indications...")
+            await self.client.start_notify(
+                UUID_COMMAND, self._command_handler  # type: ignore[arg-type]
+            )
+            self._subscribed = True
 
         logger.info("Sending activation command...")
         await self.client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
