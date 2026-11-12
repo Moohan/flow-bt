@@ -1,6 +1,10 @@
-# Flow BT - Flow 2 BLE Client Library
+# flow-bt — Flow 2 BLE client library
 
-A Python client library for interacting with Flow 2 air quality monitors via Bluetooth Low Energy (BLE).
+A Python client library (and CLI) for connecting to a Plume Labs Flow 2
+air-quality sensor over Bluetooth Low Energy, authenticating, downloading its
+stored history, and parsing it into timestamped records. All parsing is
+testable without Bluetooth hardware via a replay backend that feeds recorded
+notifications into the client exactly as bleak would.
 
 ## Installation
 
@@ -16,34 +20,98 @@ pip install -e ".[dev]"
 
 ## Usage
 
+### Python API
+
 ```python
 import asyncio
 from flow_bt import Flow2Client
 
-async def main():
-    client = Flow2Client("<device_address>")  # Your device MAC
+async def main() -> None:
+    client = Flow2Client("<device_address>")  # Your device MAC, never hardcode it
 
-    def on_data(msg_type, payload):
+    def on_data(msg_type: str, payload: float | bytes | None) -> None:
         if msg_type == "live":
             print(f"PM2.5: {payload:.2f} µg/m³")
 
-    await client.connect()
+    await client.connect()          # connect + subscribe + time-payload AUTH
     await client.start_stream(on_data)
-    await asyncio.sleep(10)  # Stream for 10 seconds
+    await asyncio.sleep(10)         # stream live readings
+    await client.fetch_history()    # trigger history dump (01 05 00)
     await client.disconnect()
 
 asyncio.run(main())
 ```
 
-## CLI
+`connect()` performs the proven R13 sequence: subscribe to DATA + COMMAND,
+write a fresh 8-byte time-payload AUTH value (Unix seconds + ms since UTC
+midnight), then the `0x02`/`0x03` COMMAND preamble. `fetch_history()` writes
+`01 05 00` and reassembles the chunked DATA stream, re-requesting on stall.
+
+### CLI
 
 ```bash
-# Discover nearby devices
+# Discover nearby Flow devices (20 s scan by default)
 flow-bt discover
+flow-bt discover --timeout 30
 
-# Stream live data from a specific device
+# Stream live PM2.5 readings from a device
 flow-bt read <device_address> --duration 60
+
+# Download history to CSV (default) or JSON
+flow-bt history <device_address> --out history.csv
+flow-bt history <device_address> --out history.json
 ```
+
+Errors (device unreachable, auth-write failure, adapter problems) print a
+one-line message and exit 1; unexpected exceptions still show the traceback.
+Ctrl+C during any command disconnects cleanly, prints "Interrupted.", and
+exits 130.
+
+## Protocol summary (from real-device captures)
+
+- **Service base:** `30390000-4E55-4C10-9DCE-B654F35FDF99`
+  - AUTH `30390201-…`, COMMAND `30390101-…`, DATA `30390102-…`
+- **Auth:** per-connection time-payload, not a static key — 8 bytes:
+  `unix_seconds` (uint32 LE) + `ms_since_UTC_midnight` (uint32 LE), derived
+  from one clock sample so `ms_today // 1000 == unix_seconds % 86400`
+  (verified on real hardware in research R13). The obsolete static `AUTH_KEY`
+  is no longer used.
+- **History fetch:** `01 05 00` on COMMAND starts the DATA stream; the device
+  pushes DATA notifications in MTU-limited chunks. Pagination uses
+  `06 <4-byte cursor>`, but the cursor is an opaque device-issued token the
+  PC cannot synthesise — the client re-sends `01 05 00` when the flow stalls,
+  mirroring the app.
+- **Live readings:** 7-byte packet `01 02 00 XX XX 00 00` on the COMMAND
+  indication channel; PM2.5 = uint16 LE at offset 3 / 1000 µg/m³.
+- **History record layout** (`docs/research/history-record-layout.md`):
+  `[type:1][timestamp:4 LE][value:4 LE float32][extra:N]`; timestamps are
+  Unix-epoch seconds accepted in a dynamic plausibility window (floor Sept
+  2020, +48 h future tolerance) so old captures keep parsing.
+
+## Known limitations
+
+- History pagination cursors are opaque: they cannot be synthesised from the
+  PC side; stalled downloads are re-initiated with `01 05 00` rather than
+  paginated with a client-generated cursor.
+- `05 <LE-uint32>` COMMAND indications (captured values 13–717) are progress
+  hints; their exact semantics are undetermined, so they are logged only and
+  never used as a hard end-of-download signal.
+- Whether the AUTH ms field is UTC- or local-time-based is open (all captures
+  are November UK, where they coincide).
+- Record type codes are **UNMAPPED** to channels/units — see research R14.
+
+## Evidence
+
+Protocol findings are documented with hex excerpts from real captures under
+`docs/research/`:
+
+- `docs/research/auth-value-structure.md` — AUTH time-payload model (R7/R13)
+- `docs/research/command-write-inventory.md` — command writes (R8/R10)
+- `docs/research/history-record-layout.md` — history record layout (R4)
+- `docs/research/r10_att_timeline.md` — R10 ATT-level reference sequence (R13)
+- `docs/handoffs/` — per-task handoffs with run logs and review findings
+
+Recorded notifications live in `tests/fixtures/*.hex` (no MACs or secrets).
 
 ## Testing without Bluetooth hardware
 
@@ -53,11 +121,6 @@ notifications into the client exactly as bleak would:
 ```bash
 python -m pytest
 ```
-
-Research captures from real hardware live in `tests/fixtures/*.hex`.  Note that
-the current device under test emits zero DATA notifications under tested
-conditions (see `docs/research/`), so the replay backend is validated against
-synthetic live packets plus the empty research fixtures.
 
 ## Code quality
 

@@ -76,6 +76,14 @@ the 0x6af1xxxx range).
 
 ## 3. UNKNOWNs (do not guess)
 
+**Record types → channels: UNMAPPED.** The type codes observed in records
+({0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0d}) identify
+sensor channels/kinds, but no type code is mapped to a pollutant or unit
+(µg/m³ vs index vs raw counter). Do not assume any mapping — see research
+task R14 (docs/handoffs/R14.md) for the channel-mapping work. The only
+anchored channel is the live stream: the 7-byte live packet decodes as
+PM2.5 = uint16 LE at offset 3 / 1000 in µg/m³.
+
 - U1: Exact field boundaries within the `extra` bytes (is there a second value? flags? sequence number?). The 4-byte trailing field does not decode as a clean float32.
 - U2: Units and physical meaning of each type code and of the value field (µg/m³? raw ADC? counter?).
 - U3: Meaning of the type=0x07 large values (~12355) — counter, raw sensor, or different unit/scale.
