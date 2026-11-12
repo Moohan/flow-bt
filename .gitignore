@@ -66,6 +66,10 @@ Thumbs.db
 *.pcap
 *.btsnoop
 
+# CLI output files (flow-bt history --out / read)
+*.csv
+*.json
+
 # Desloppify
 .desloppify/
 .claude/
