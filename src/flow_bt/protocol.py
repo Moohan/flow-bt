@@ -152,9 +152,11 @@ def parse_history_records(
 def decode_live_pm_value(data: bytes) -> float | None:
     """Decode PM2.5 value from a live data packet.
 
-    Supports two packet formats observed on Flow 2 hardware:
+    Supports two packet formats:
 
-    * 20-byte packet (synthetic/legacy): float32 LE PM2.5 at offset 8.
+    * 20-byte packet (synthetic/legacy only -- never observed on real Flow 2
+      hardware): float32 LE PM2.5 at offset 8. Kept so legacy/synthetic
+      fixtures still decode.
     * 7-byte packet (real hardware): ``01 02 00`` header, uint16 LE
       PM2.5*1000 at offset 3, ``00 00`` footer.  PM2.5 =
       uint16_LE(data[3:5]) / 1000.0.

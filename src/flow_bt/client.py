@@ -4,22 +4,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Callable, Union
+from typing import Callable
 
 from bleak import BleakClient
 
 from .constants import (
-    build_auth_payload,
     CMD_ACTIVATE,
     CMD_FETCH_HISTORY,
+    CMD_STATUS_PREAMBLE,
     LIVE_DATA_PACKET_SIZE,
     UUID_AUTH,
     UUID_BATTERY,
     UUID_COMMAND,
     UUID_DATA,
+    build_auth_payload,
 )
 from .exceptions import (
-    AuthenticationError,
+    AuthWriteError,
     Flow2ConnectionError,
     NotConnectedError,
 )
@@ -28,7 +29,7 @@ from .protocol import decode_live_pm_value
 logger = logging.getLogger(__name__)
 
 # Type aliases for data callback
-DataCallback = Callable[[str, Union[float, bytes, None]], None]
+DataCallback = Callable[[str, float | bytes | None], None]
 
 
 class Flow2Client:
@@ -38,7 +39,7 @@ class Flow2Client:
     and historical data retrieval from Flow 2 devices.
 
     Example:
-        >>> async def on_data(msg_type: str, payload: Union[float, bytes]) -> None:
+        >>> async def on_data(msg_type: str, payload: float | bytes | None) -> None:
         ...     if msg_type == "live":
         ...         print(f"PM2.5: {payload:.2f}")
         ...
@@ -84,7 +85,7 @@ class Flow2Client:
 
         Raises:
             Flow2ConnectionError: If connection fails
-            AuthenticationError: If authentication fails
+            AuthWriteError: If the time-payload AUTH write fails
         """
         logger.info(f"Connecting to {self.address}...")
         try:
@@ -110,11 +111,21 @@ class Flow2Client:
             # Sample the clock once so both AUTH fields refer to the same
             # instant; the ms field is derived from that same sample, so the
             # device-side invariant ms_today // 1000 == unix % 86400 holds.
+            # A failure here is an AuthWriteError -- it propagates directly
+            # (see the outer handler below) and is never confused with a
+            # transport/connect failure.
             logger.info("Writing time-payload AUTH...")
-            auth_payload = build_auth_payload(int(time.time()))
-            await self.client.write_gatt_char(
-                UUID_AUTH, auth_payload, response=True
-            )
+            try:
+                auth_payload = build_auth_payload(int(time.time()))
+                await self.client.write_gatt_char(
+                    UUID_AUTH, auth_payload, response=True
+                )
+            except AuthWriteError:
+                raise
+            except Exception as e:
+                raise AuthWriteError(
+                    f"Failed to write AUTH payload to {self.address}: {e}"
+                ) from e
             logger.info("AUTH written (%d bytes).", len(auth_payload))
 
             # Preamble: 0x02 then 0x03 on COMMAND, per the proven R13 sequence
@@ -124,15 +135,19 @@ class Flow2Client:
                 UUID_COMMAND, CMD_ACTIVATE, response=True
             )
             await self.client.write_gatt_char(
-                UUID_COMMAND, bytes([0x03]), response=True
+                UUID_COMMAND, CMD_STATUS_PREAMBLE, response=True
             )
 
+        except AuthWriteError:
+            # AUTH-write failure: clean up the half-open connection and let the
+            # AuthWriteError propagate (it subclasses Flow2ConnectionError).
+            if self.client:
+                await self.client.disconnect()
+            raise
         except Exception as e:
             logger.error(f"Connection failed: {e}")
             if self.client:
                 await self.client.disconnect()
-            if "Authentication" in str(e):
-                raise AuthenticationError(f"Authentication failed: {e}") from e
             raise Flow2ConnectionError(
                 f"Could not connect to {self.address}: {e}"
             ) from e
@@ -236,6 +251,23 @@ class Flow2Client:
                 logger.warning(f"Error stopping command indications: {e}")
 
         logger.info("Streaming stopped.")
+
+    # History download state machine (see docs/research/command-write-inventory.md
+    # section 9 and docs/handoffs/C6.md):
+    #
+    #   1. Send CMD_FETCH_HISTORY ("01 05 00") to start the DATA stream.
+    #   2. Wait for silence: if no DATA notification arrives within
+    #      _history_page_stall seconds and we still have page re-attempts left,
+    #      re-send CMD_FETCH_HISTORY to request the next page (pagination cursors
+    #      are opaque device-issued tokens the client cannot synthesise).
+    #   3. If silence persists past _history_page_reattempts re-requests, or the
+    #      hard overall download deadline is reached, treat the download as
+    #      ended (deadline path).
+    #   4. Otherwise, once silence exceeds _history_timeout after the last DATA
+    #      chunk, the download is complete (silence-end path).
+    #
+    # The "05 <LE-uint32>" COMMAND indications are progress hints only (their
+    # semantics are undetermined) and are never used as a hard end signal.
 
     async def fetch_history(self) -> None:
         """Trigger the device to dump its history data.

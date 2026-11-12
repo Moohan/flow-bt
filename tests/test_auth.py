@@ -8,7 +8,7 @@ See docs/research/auth-value-structure.md and docs/handoffs/R13.md.
 
 import struct
 
-from flow_bt.constants import AUTH_KEY, build_auth_payload
+from flow_bt.constants import build_auth_payload
 
 
 class TestBuildAuthPayload:
@@ -73,7 +73,3 @@ class TestBuildAuthPayload:
         assert ms_today // 1000 == unix_seconds % 86400
 
 
-def test_auth_key_constant_still_defined() -> None:
-    """AUTH_KEY remains defined (deprecated) but is no longer written by the client."""
-    assert bytes([0xA5, 0x97, 0x14, 0x69, 0x30, 0xB0, 0x13, 0x03]) == AUTH_KEY
-    assert len(AUTH_KEY) == 8

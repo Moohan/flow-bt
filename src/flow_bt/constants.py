@@ -12,11 +12,9 @@ UUID_DATA: Final[str] = "30390102-4E55-4C10-9DCE-B654F35FDF99"
 UUID_BATTERY: Final[str] = "00002a19-0000-1000-8000-00805f9b34fb"
 
 # Authentication
-# NOTE: AUTH_KEY (static 8-byte value) is obsolete -- the device expects a
-# fresh time-payload AUTH value on each connection. See docs/handoffs/R13.md
-# and docs/research/auth-value-structure.md for the time-sync model, and
-# build_auth_payload() below for the constructor.
-AUTH_KEY: Final[bytes] = bytes([0xA5, 0x97, 0x14, 0x69, 0x30, 0xB0, 0x13, 0x03])
+# NOTE: the static AUTH_KEY is obsolete (see docs/handoffs/R13.md and
+# docs/research/auth-value-structure.md); the device expects a fresh
+# time-payload AUTH value on each connection via build_auth_payload() below.
 
 
 def build_auth_payload(unix_seconds: int) -> bytes:
@@ -46,6 +44,10 @@ def build_auth_payload(unix_seconds: int) -> bytes:
 
 # Commands
 CMD_ACTIVATE: Final[bytes] = bytes([0x02])
+# CMD_STATUS_PREAMBLE (0x03) is the second half of the COMMAND preamble in the
+# proven R13 positive-control sequence: AUTH (time payload) -> 0x02 -> 0x03 ->
+# 01 05 00. See docs/handoffs/R13.md (V1) and docs/research/r10_att_timeline.md.
+CMD_STATUS_PREAMBLE: Final[bytes] = bytes([0x03])
 # History download command grammar, recovered from the R10 bugreport capture
 # (docs/research/command-write-inventory.md section 9; docs/handoffs/R10.md):
 #   * ``01 05 00`` (CMD_FETCH_HISTORY) starts the history DATA stream on the
@@ -59,6 +61,10 @@ CMD_FETCH_HISTORY: Final[bytes] = bytes([0x01, 0x05, 0x00])
 CMD_HISTORY_PAGE: Final[bytes] = bytes([0x06])
 
 # Packet sizes
+# LIVE_DATA_PACKET_SIZE (20-byte float32) is the synthetic/legacy format:
+# it was never observed on real Flow 2 hardware (real devices emit the
+# 7-byte 01 02 00 XX XX 00 00 live packet). Kept only so legacy/synthetic
+# fixtures still decode; see decode_live_pm_value().
 LIVE_DATA_PACKET_SIZE: Final[int] = 20
 LIVE_DATA_PACKET_SIZE_7BYTE: Final[int] = 7
 

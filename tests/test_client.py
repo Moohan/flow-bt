@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from flow_bt.client import Flow2Client
-from flow_bt.exceptions import Flow2ConnectionError, NotConnectedError
+from flow_bt.exceptions import AuthWriteError, Flow2ConnectionError, NotConnectedError
 
 
 @pytest.fixture
@@ -51,6 +51,28 @@ async def test_connect_failure(client: Flow2Client) -> None:
         mock_instance.connect.side_effect = Exception("Bluetooth down")
 
         with pytest.raises(Flow2ConnectionError, match="Could not connect"):
+            await client.connect()
+
+
+@pytest.mark.asyncio
+async def test_connect_auth_write_failure_raises_auth_write_error(
+    client: Flow2Client,
+) -> None:
+    """A failed AUTH write raises AuthWriteError (a Flow2ConnectionError).
+
+    The old string-matching handler ("if 'Authentication' in str(e)") never
+    fired meaningfully; an AUTH-write failure now maps directly.
+    """
+    with patch("flow_bt.client.BleakClient") as mock_bleak:
+        mock_instance = AsyncMock()
+        mock_bleak.return_value = mock_instance
+        mock_instance.connect = AsyncMock()
+        mock_instance.start_notify = AsyncMock()
+        mock_instance.is_connected = True
+        # The AUTH write is the first write after the subscriptions.
+        mock_instance.write_gatt_char = AsyncMock(side_effect=Exception("ATT error"))
+
+        with pytest.raises(AuthWriteError, match="Failed to write AUTH payload"):
             await client.connect()
 
 
