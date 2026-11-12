@@ -11,8 +11,12 @@ docs/research/history-record-layout.md):
 
 - ``type`` (1 byte): record channel / kind code. Observed set
   {0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0d}.
-- ``timestamp`` (4 bytes, LE uint32): Unix-epoch seconds, November 2026
-  (``0x6af1xxxx`` range).
+- ``timestamp`` (4 bytes, LE uint32): Unix-epoch seconds. Records are
+  accepted within a dynamic plausibility window (see
+  :func:`parse_history_records`): a fixed floor well before any Flow 2
+  data, up to 48 hours into the future to tolerate device-clock skew. A
+  previously hardcoded November-2026 upper bound silently expired on
+  2026-11-12T18:05:52Z and dropped every newer record.
 - ``value`` (4 bytes, LE float32): sensor reading for that channel.
 - ``extra`` (N >= 0 bytes): trailing bytes of uncertain meaning. The dominant
   record length is 13 bytes, i.e. N = 4 extra bytes.
@@ -24,6 +28,7 @@ record's type byte, or the end of the reassembled stream for the final record.
 from __future__ import annotations
 
 import struct
+import time
 from dataclasses import dataclass
 
 from .constants import (
@@ -39,14 +44,19 @@ HISTORY_RECORD_TYPES: frozenset[int] = frozenset(
     {0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0D}
 )
 
-# Plausible Unix-epoch window for Flow 2 history records (November 2026).
-# The R4 (Nov 9) capture used 0x6af1xxxx timestamps; the R13 positive control
-# (Nov 12) extended observed timestamps into 0x6af5xxxx, so the window covers
-# 0x6af1xxxx through 0x6af5xxxx. Used to distinguish real record starts from
-# byte sequences that merely look like a timestamp inside a record's
-# ``extra`` field.
-HISTORY_TS_LO: int = 0x6AF10000
-HISTORY_TS_HI: int = 0x6AF60000
+# Plausible Unix-epoch window for Flow 2 history records.
+#
+# The window is dynamic, computed at call time: a hardcoded upper bound
+# silently expires — the previous ``0x6AF60000`` cap (2026-11-12T18:05:52Z)
+# caused every newer record to be dropped (see docs/handoffs/C7.md and the
+# C8 fix). Records are accepted from a fixed sane floor (September 2020,
+# well before any Flow 2 data) up to 48 hours into the future, allowing for
+# modest device-clock skew. Callers may override both bounds with the
+# ``ts_lo``/``ts_hi`` keyword arguments of :func:`parse_history_records`.
+# Used to distinguish real record starts from byte sequences that merely look
+# like a timestamp inside a record's ``extra`` field.
+HISTORY_TS_FLOOR: int = 1600000000  # September 2020 — fixed sane floor
+HISTORY_FUTURE_TOLERANCE_S: int = 48 * 3600  # records may carry future skew
 
 RECORD_HEADER_SIZE: int = 9  # type(1) + timestamp(4) + value(4)
 
@@ -71,7 +81,12 @@ class HistoryRecord:
     offset: int
 
 
-def parse_history_records(data: bytes) -> list[HistoryRecord]:
+def parse_history_records(
+    data: bytes,
+    *,
+    ts_lo: int | None = None,
+    ts_hi: int | None = None,
+) -> list[HistoryRecord]:
     """Parse history records from a reassembled stream of DATA notification bytes.
 
     Scans *data* for record starts (a valid type byte followed by a LE uint32
@@ -83,11 +98,20 @@ def parse_history_records(data: bytes) -> list[HistoryRecord]:
     Args:
         data: Reassembled bytes from one or more DATA notifications (handle
             0x0028), in capture/delivery order.
+        ts_lo: Inclusive lower bound on the record timestamp (Unix seconds).
+            Defaults to :data:`HISTORY_TS_FLOOR`.
+        ts_hi: Inclusive upper bound on the record timestamp (Unix seconds).
+            Defaults to ``int(time.time()) + HISTORY_FUTURE_TOLERANCE_S``.
 
     Returns:
         List of :class:`HistoryRecord` instances, in stream order. May be empty
         if *data* contains no recognizable records.
     """
+    if ts_lo is None:
+        ts_lo = HISTORY_TS_FLOOR
+    if ts_hi is None:
+        ts_hi = int(time.time()) + HISTORY_FUTURE_TOLERANCE_S
+
     records: list[HistoryRecord] = []
     n = len(data)
 
@@ -97,7 +121,7 @@ def parse_history_records(data: bytes) -> list[HistoryRecord]:
     while i <= n - RECORD_HEADER_SIZE:
         if data[i] in HISTORY_RECORD_TYPES:
             ts = struct.unpack_from("<I", data, i + 1)[0]
-            if HISTORY_TS_LO <= ts <= HISTORY_TS_HI:
+            if ts_lo <= ts <= ts_hi:
                 starts.append(i)
         i += 1
 

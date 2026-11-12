@@ -1,6 +1,7 @@
 """Tests for protocol utilities."""
 
 import struct
+import time
 
 from flow_bt.protocol import decode_live_pm_value, parse_history_records
 
@@ -222,6 +223,37 @@ class TestParseHistoryRecords:
         assert records[1].extra == b"\x03\x03\x00\x00"
         assert records[2].offset == 22
         assert abs(records[2].value - 100.0) < 0.001
+
+    def test_record_with_current_timestamp_parses(self) -> None:
+        """A record stamped with the current time is inside the dynamic window."""
+        now = int(time.time())
+        data = _make_record(0x03, now, 2.0, b"\x03\x03\x00\x00")
+        records = parse_history_records(data)
+        assert len(records) == 1
+        assert records[0].timestamp == now
+
+    def test_record_thirty_days_future_is_rejected(self) -> None:
+        """The default window tolerates ~48 h of skew; 30 days out is expired."""
+        future = int(time.time()) + 30 * 24 * 3600
+        assert parse_history_records(_make_record(0x03, future, 2.0)) == []
+
+    def test_record_2017_below_floor_is_rejected(self) -> None:
+        """A 2017 timestamp is below the fixed floor (September 2020)."""
+        assert parse_history_records(_make_record(0x03, 1500000000, 2.0)) == []
+
+    def test_explicit_ts_lo_ts_hi_override_defaults(self) -> None:
+        """Explicit ts_lo/ts_hi override the dynamic defaults."""
+        now = int(time.time())
+        recent = _make_record(0x03, now, 2.0)
+        ancient = _make_record(0x03, 1500000000, 2.0)
+        assert len(parse_history_records(recent)) == 1
+        assert parse_history_records(ancient) == []
+        # Explicit bounds accept the ancient record...
+        assert (
+            len(parse_history_records(ancient, ts_lo=0, ts_hi=0xFFFFFFFF)) == 1
+        )
+        # ...and an explicit ts_hi below `now` rejects the recent record.
+        assert parse_history_records(recent, ts_lo=0, ts_hi=now - 1) == []
 
 
 class TestHistoryRecordFromFixture:
