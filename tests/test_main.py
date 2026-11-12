@@ -6,7 +6,11 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
+from bleak import BleakError
+
 from flow_bt.__main__ import _write_csv, _write_json, main
+from flow_bt.exceptions import Flow2ConnectionError
 from flow_bt.protocol import HistoryRecord
 
 
@@ -132,3 +136,110 @@ def test_main_read_command() -> None:
         # Should not raise
         with contextlib.suppress(SystemExit):
             main()
+
+
+def test_main_discover_uses_default_timeout() -> None:
+    """discover scans for 20 s by default (advertising is intermittent)."""
+    with patch.object(sys, "argv", ["flow-bt", "discover"]), patch(
+        "flow_bt.__main__.BleakScanner"
+    ) as mock_bleak_scanner:
+        mock_bleak_scanner.discover = AsyncMock(return_value=[])
+
+        with contextlib.suppress(SystemExit):
+            main()
+
+        mock_bleak_scanner.discover.assert_called_once_with(timeout=20.0)
+
+
+def test_main_discover_passes_custom_timeout() -> None:
+    """discover forwards --timeout to BleakScanner.discover."""
+    with patch.object(sys, "argv", ["flow-bt", "discover", "--timeout", "30"]), patch(
+        "flow_bt.__main__.BleakScanner"
+    ) as mock_bleak_scanner:
+        mock_bleak_scanner.discover = AsyncMock(return_value=[])
+
+        with contextlib.suppress(SystemExit):
+            main()
+
+        mock_bleak_scanner.discover.assert_called_once_with(timeout=30.0)
+
+
+def test_main_history_connection_error_exits_one() -> None:
+    """history prints a one-line error and exits 1 when the connection fails."""
+    with patch.object(
+        sys,
+        "argv",
+        ["flow-bt", "history", "AA:BB:CC:DD:EE:FF", "--out", "out.csv"],
+    ), patch("flow_bt.__main__.Flow2Client") as mock_client:
+        mock_client.return_value.connect = AsyncMock(
+            side_effect=Flow2ConnectionError("device not found")
+        )
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+
+
+def test_main_history_bleak_error_exits_one() -> None:
+    """history exits 1 (no traceback) on a bleak.BleakError."""
+    with patch.object(
+        sys,
+        "argv",
+        ["flow-bt", "history", "AA:BB:CC:DD:EE:FF", "--out", "out.csv"],
+    ), patch("flow_bt.__main__.Flow2Client") as mock_client:
+        mock_client.return_value.connect = AsyncMock(
+            side_effect=BleakError("adapter off")
+        )
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+
+
+def test_main_history_unwritable_output_fails_fast() -> None:
+    """history validates the output path is writable before connecting."""
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "flow-bt",
+            "history",
+            "AA:BB:CC:DD:EE:FF",
+            "--out",
+            "/nonexistent-dir/out.csv",
+        ],
+    ), patch("flow_bt.__main__.Flow2Client") as mock_client:
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        mock_client.assert_not_called()
+
+
+def test_main_read_keyboard_interrupt_exits_130() -> None:
+    """Ctrl+C during read disconnects cleanly and exits 130."""
+    with patch.object(
+        sys,
+        "argv",
+        ["flow-bt", "read", "AA:BB:CC:DD:EE:FF", "--duration", "0"],
+    ), patch("flow_bt.__main__.Flow2Client") as mock_client, patch(
+        "flow_bt.__main__.asyncio.sleep", side_effect=KeyboardInterrupt
+    ):
+        mock_client_instance = type(
+            "MockClient",
+            (),
+            {
+                "connect": AsyncMock(),
+                "start_stream": AsyncMock(),
+                "disconnect": AsyncMock(),
+            },
+        )()
+        mock_client.return_value = mock_client_instance
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 130
+        mock_client_instance.disconnect.assert_called_once()

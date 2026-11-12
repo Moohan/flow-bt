@@ -7,20 +7,40 @@ import asyncio
 import csv
 import json
 import logging
+import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from bleak import BleakScanner
+from bleak import BleakError, BleakScanner
 
 from flow_bt.client import Flow2Client
+from flow_bt.exceptions import Flow2ConnectionError, NotConnectedError
 from flow_bt.protocol import HistoryRecord, parse_history_records
 
 logger = logging.getLogger(__name__)
 
 
-async def discover() -> None:
-    """Discover Flow devices."""
-    print("Searching for Flow devices...")
-    devices = await BleakScanner.discover()
+async def _safe_disconnect(client: Flow2Client) -> None:
+    """Best-effort disconnect used on error paths; never raises."""
+    try:
+        await client.disconnect()
+    except Exception as e:  # cleanup must never mask the original failure
+        logger.warning("Error during disconnect: %s", e)
+
+
+async def discover(timeout: float = 20.0) -> None:
+    """Discover Flow devices.
+
+    Args:
+        timeout: Scan duration in seconds. Advertising is intermittent, so a
+            longer default (20 s) gives the sensor a chance to be heard.
+    """
+    try:
+        print(f"Searching for Flow devices (timeout {timeout:.0f}s)...")
+        devices = await BleakScanner.discover(timeout=timeout)
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        sys.exit(130)
     flow_devices = [d for d in devices if d.name and "FLOW" in d.name.upper()]
 
     if not flow_devices:
@@ -47,9 +67,14 @@ async def read_live(address: str, duration: int) -> None:
         print(f"Streaming live data for {duration} seconds... (Ctrl+C to stop)")
         await asyncio.sleep(duration)
     except KeyboardInterrupt:
-        # Gracefully handle interruption
-        print("\nStreaming interrupted by user.")
-    finally:
+        print("\nInterrupted.")
+        await _safe_disconnect(client)
+        sys.exit(130)
+    except (Flow2ConnectionError, NotConnectedError, BleakError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        await _safe_disconnect(client)
+        sys.exit(1)
+    else:
         await client.disconnect()
 
 
@@ -61,11 +86,24 @@ async def read_history(address: str, out: str) -> None:
     parses the reassembled history stream into :class:`HistoryRecord`s and
     writes them to *out* (``.csv`` or ``.json``).
 
+    The output path is validated for writability before connecting so a bad
+    path fails fast instead of deep into a BLE session.
+
     Args:
         address: Bluetooth MAC address of the Flow 2 device.
         out: Output file path. Suffix ``.json`` writes JSON; anything else
             writes CSV.
     """
+    # Fail fast: validate the output path is writable before we connect.
+    out_path = Path(out)
+    parent = out_path.parent if str(out_path.parent) else Path(".")
+    if not parent.exists():
+        print(f"Error: output directory does not exist: {parent}", file=sys.stderr)
+        sys.exit(1)
+    if not os.access(parent, os.W_OK):
+        print(f"Error: output path is not writable: {out_path}", file=sys.stderr)
+        sys.exit(1)
+
     client = Flow2Client(address)
     history_data: bytearray = bytearray()
 
@@ -80,7 +118,15 @@ async def read_history(address: str, out: str) -> None:
         await client.connect()
         await client.start_stream(on_data)
         await client.fetch_history()
-    finally:
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        await _safe_disconnect(client)
+        sys.exit(130)
+    except (Flow2ConnectionError, NotConnectedError, BleakError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        await _safe_disconnect(client)
+        sys.exit(1)
+    else:
         await client.disconnect()
 
     if not history_data:
@@ -94,13 +140,15 @@ async def read_history(address: str, out: str) -> None:
 
     print(f"Parsed {len(records)} history records from {len(history_data)} bytes.")
 
-    out_path = Path(out)
     if out_path.suffix.lower() == ".json":
         _write_json(records, out_path)
     else:
         _write_csv(records, out_path)
 
-    print(f"History written to {out_path}")
+    print(
+        f"History written to {out_path} "
+        f"({out_path.stat().st_size} bytes)."
+    )
 
 
 def _write_csv(records: list[HistoryRecord], out_path: Path) -> None:
@@ -169,7 +217,15 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
     # Discover command
-    subparsers.add_parser("discover", help="Discover nearby Flow devices")
+    discover_parser = subparsers.add_parser(
+        "discover", help="Discover nearby Flow devices"
+    )
+    discover_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=20.0,
+        help="Scan duration in seconds (default: 20; advertising is intermittent)",
+    )
 
     # Read command
     read_parser = subparsers.add_parser("read", help="Read live data from a device")
@@ -191,14 +247,20 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.command == "discover":
-        asyncio.run(discover())
-    elif args.command == "read":
-        asyncio.run(read_live(args.address, args.duration))
-    elif args.command == "history":
-        asyncio.run(read_history(args.address, args.out))
-    else:
-        parser.print_help()
+    try:
+        if args.command == "discover":
+            asyncio.run(discover(timeout=args.timeout))
+        elif args.command == "read":
+            asyncio.run(read_live(args.address, args.duration))
+        elif args.command == "history":
+            asyncio.run(read_history(args.address, args.out))
+        else:
+            parser.print_help()
+    except KeyboardInterrupt:
+        # Top-level safety net: any command interrupted by Ctrl+C exits 130
+        # after the command's own cleanup has run.
+        print("\nInterrupted.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
