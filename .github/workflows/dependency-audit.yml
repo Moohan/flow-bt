@@ -1,0 +1,47 @@
+name: Dependency audit
+
+on:
+  push:
+    branches: [main, agent-harness]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [runtime, development, scanner]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Resolve dependencies in an isolated environment
+        shell: bash
+        env:
+          SCOPE: ${{ matrix.scope }}
+        run: |
+          python -m venv "$RUNNER_TEMP/audited"
+          venv="$RUNNER_TEMP/audited/bin"
+          "$venv/python" -m pip install --upgrade pip "setuptools>=84.1"
+          case "$SCOPE" in
+            runtime) "$venv/python" -m pip install -e . ;;
+            development) "$venv/python" -m pip install -e ".[dev]" ;;
+            scanner) "$venv/python" -m pip install -r requirements-ci.txt ;;
+          esac
+          "$venv/python" -m pip check
+          "$venv/python" -m pip list --format=freeze --exclude-editable > resolved.txt
+      - name: Audit resolved third-party packages
+        run: |
+          python -m pip install -r requirements-audit.txt
+          python -m pip_audit --strict --no-deps --disable-pip -r resolved.txt
