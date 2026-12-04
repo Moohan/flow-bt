@@ -73,7 +73,15 @@ flow-bt read <device_address> --duration 60
 # Download history to CSV (default) or JSON
 flow-bt history <device_address> --out history.csv
 flow-bt history <device_address> --out history.json
+# Explicitly opt in to a deadline/disconnection-terminated partial export:
+flow-bt history <device_address> --out history.csv --allow-partial
 ```
+
+History export uses the returned download result, not individual callbacks.
+Deadline/disconnection and empty/unparseable data exit nonzero by default.
+`--allow-partial` permits exporting received, parseable bytes after a deadline
+or disconnection. Output is replaced only after a successful write; nonfinite
+parsed values are represented as JSON null or empty CSV cells.
 
 Errors (device unreachable, auth-write failure, adapter problems) print a
 one-line message and exit 1; unexpected exceptions still show the traceback.

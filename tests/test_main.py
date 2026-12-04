@@ -4,14 +4,18 @@ import asyncio
 import contextlib
 import json
 import sys
+import struct
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from bleak import BleakError
 
-from flow_bt.__main__ import _write_csv, _write_json, main, read_live
+from flow_bt.__main__ import (
+    _write_csv, _write_history_atomic, _write_json, main, read_history, read_live,
+)
 from flow_bt.exceptions import Flow2ConnectionError
+from flow_bt.history import HistoryDownload, HistoryTermination
 from flow_bt.protocol import HistoryRecord
 
 
@@ -87,7 +91,9 @@ def test_main_history_command() -> None:
             {
                 "connect": AsyncMock(),
                 "start_stream": AsyncMock(),
-                "fetch_history": AsyncMock(),
+                "fetch_history": AsyncMock(return_value=HistoryDownload(
+                    b"", HistoryTermination.SILENCE
+                )),
                 "disconnect": AsyncMock(),
             },
         )()
@@ -257,3 +263,58 @@ async def test_read_cancellation_disconnects() -> None:
             await read_live("AA:BB:CC:DD:EE:FF", 10)
 
         transport.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_partial_history_requires_opt_in(tmp_path: Path) -> None:
+    path = tmp_path / "history.json"
+    path.write_text("old", encoding="utf-8")
+    raw = struct.pack("<BIf", 3, 1794226927, 2.0)
+    with patch("flow_bt.__main__.Flow2Client") as mock_client:
+        transport = mock_client.return_value
+        transport.connect = AsyncMock()
+        transport.start_stream = AsyncMock()
+        transport.disconnect = AsyncMock()
+        transport.fetch_history = AsyncMock(
+            return_value=HistoryDownload(raw, HistoryTermination.DEADLINE)
+        )
+        with pytest.raises(SystemExit) as exc:
+            await read_history("device", str(path))
+        assert exc.value.code == 1
+        assert path.read_text(encoding="utf-8") == "old"
+        await read_history("device", str(path), allow_partial=True)
+    assert json.loads(path.read_text(encoding="utf-8"))[0]["value"] == 2.0
+
+
+def test_atomic_export_preserves_destination_on_failure(tmp_path: Path) -> None:
+    path = tmp_path / "history.csv"
+    path.write_text("old", encoding="utf-8")
+    with patch(
+        "flow_bt.__main__._write_csv", side_effect=OSError("disk full")
+    ), pytest.raises(OSError, match="disk full"):
+        _write_history_atomic(_make_records(), path)
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_export_nonfinite_values(tmp_path: Path) -> None:
+    record = HistoryRecord(3, 1794226927, float("nan"), b"", 0)
+    json_path = tmp_path / "history.json"
+    csv_path = tmp_path / "history.csv"
+    _write_history_atomic([record], json_path)
+    _write_history_atomic([record], csv_path)
+    assert json.loads(json_path.read_text(encoding="utf-8"))[0]["value"] is None
+    assert ",," in csv_path.read_text(encoding="utf-8").splitlines()[1]
+
+
+@pytest.mark.parametrize("args", [
+    ["discover", "--timeout", "nan"],
+    ["discover", "--timeout", "0"],
+    ["read", "device", "--duration", "-1"],
+])
+def test_invalid_cli_duration(args: list[str]) -> None:
+    with patch.object(sys, "argv", ["flow-bt", *args]), pytest.raises(
+        SystemExit
+    ) as exc:
+        main()
+    assert exc.value.code == 2
