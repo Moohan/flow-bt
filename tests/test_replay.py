@@ -310,7 +310,7 @@ async def test_flow2client_replay_auth_time_payload_written() -> None:
 
     The payload is written to AUTH as a Write Request (response=True): 8 bytes
     whose two uint32 LE fields (unix seconds, ms since UTC midnight) satisfy
-    the time invariant (see docs/handoffs/R13.md).
+    the time invariant (see docs/research/auth-value-structure.md).
     """
     replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
     client = Flow2Client("AA:BB:CC:DD:EE:FF")

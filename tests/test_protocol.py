@@ -328,7 +328,7 @@ class TestHistoryRecordFromFixture:
         """The R13 V1 fixture (3 DATA notifications, 244/244/52 bytes)
         reassembles into a 540-byte stream that parses into history records.
 
-        Real-device evidence from docs/handoffs/R13.md: V1 produced 3 DATA
+        Real-device evidence from docs/research/protocol.md: V1 produced 3 DATA
         notifications / 540 bytes after the time-payload AUTH + 02 + 03 +
         01 05 00 sequence.
         """
