@@ -60,7 +60,10 @@ fetch to avoid accepting queued bytes from the previous request.
 The returned `HistoryDownload` contains immutable raw bytes, a termination
 reason (`silence`, `deadline` or `disconnected`) and the last status hint.
 Legacy history callbacks remain available, but use the return value for
-exports rather than reconstructing it from callbacks.
+exports rather than reconstructing it from callbacks. The synchronous
+callback should return promptly; its exceptions are logged without interrupting
+BLE delivery. Unsolicited DATA is delivered but not accumulated in the fetch
+buffer, which is released after each attempt.
 
 ### CLI
 

@@ -427,16 +427,9 @@ async def test_fetch_history_reassembles_r10_history_stream() -> None:
         assert result.data == expected
         assert result.termination is HistoryTermination.SILENCE
 
-    # Let the notify loop drain any injected tail into the buffer (it can
-    # arrive after fetch_history's silence-based completion).
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and len(client._history_buffer) < len(expected):
-        await asyncio.sleep(0.05)
-
     await replay.disconnect()
 
-    assert len(client._history_buffer) == len(expected)  # 43 912
-    assert bytes(client._history_buffer) == expected
+    assert not client._history_buffer  # released after returning immutable data
     assert any(
         p == expected for _, p in received if isinstance(p, bytes)
     ), "reassembled buffer not delivered via callback"
@@ -467,8 +460,8 @@ async def test_start_stream_subscribes_to_data_and_command() -> None:
 
 
 @pytest.mark.asyncio
-async def test_history_chunk_reassembly() -> None:
-    """Multiple history notifications are accumulated in the reassembly buffer."""
+async def test_unsolicited_history_chunks_are_delivered_not_retained() -> None:
+    """Unsolicited notifications are delivered without growing the fetch buffer."""
     chunk1 = b"\x02" * 30   # history-sized (>20 bytes)
     chunk2 = b"\x03" * 25   # history-sized (>20 bytes)
 
@@ -490,9 +483,7 @@ async def test_history_chunk_reassembly() -> None:
         # Allow notifications to be pulled from queue and buffered
         await asyncio.sleep(0.5)
 
-    # Both chunks should be in the reassembly buffer
-    assert len(client._history_buffer) == 55  # 30 + 25
-    assert bytes(client._history_buffer) == chunk1 + chunk2
+    assert not client._history_buffer
 
     # Immediate per-chunk callbacks were also delivered
     assert len(received) == 2
@@ -724,13 +715,14 @@ async def test_history_preserves_short_and_live_shaped_data() -> None:
         await client.connect()
         await client.start_stream(lambda m, p: received.append((m, p)))
         try:
-            await asyncio.wait_for(
+            (result, _) = await asyncio.wait_for(
                 asyncio.gather(client.fetch_history(), inject()), timeout=5
             )
         finally:
             await client.disconnect()
 
-    assert bytes(client._history_buffer) == b"".join(chunks)
+    assert result.data == b"".join(chunks)
+    assert not client._history_buffer
     assert received == [("history", chunk) for chunk in chunks] + [
         ("history", b"".join(chunks))
     ]
@@ -863,3 +855,97 @@ async def test_history_retries_are_spaced() -> None:
             assert len(requests) == 2
         finally:
             await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_callback_error_does_not_break_history_delivery(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_timeout = 0.05
+    chunk = b"history fragment"
+    delivered: list[object] = []
+
+    def callback(msg_type: str, payload: object) -> None:
+        delivered.append(payload)
+        raise ValueError("application callback failed")
+
+    async def inject() -> None:
+        while not any(w[1] == CMD_FETCH_HISTORY for w in replay.writes):
+            await asyncio.sleep(0.005)
+        replay.inject_notification(chunk, UUID_DATA)
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(callback)
+        try:
+            result, _ = await asyncio.wait_for(
+                asyncio.gather(client.fetch_history(), inject()), timeout=3
+            )
+            assert result.data == chunk
+            assert delivered == [chunk, chunk]
+            replay.inject_notification(bytes(32), UUID_DATA)
+            await asyncio.sleep(0.1)
+            assert delivered == [chunk, chunk, bytes(32)]
+            assert caplog.text.count("Application data callback failed") == 3
+            assert not client._history_buffer
+        finally:
+            await client.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_history_buffer_released_on_failed_fetch(cancel: bool) -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    received = asyncio.Event()
+    release_write = asyncio.Event()
+    chunk = b"partial history"
+
+    def callback(msg_type: str, payload: object) -> None:
+        if msg_type == "history" and payload == chunk:
+            received.set()
+
+    async def blocked_write(*args: object, **kwargs: object) -> None:
+        replay.inject_notification(chunk, UUID_DATA)
+        await release_write.wait()
+        raise RuntimeError("write failed")
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(callback)
+        # Let the keep-alive run before replacing the history command write.
+        await asyncio.sleep(0)
+        try:
+            with patch.object(replay, "write_gatt_char", blocked_write):
+                task = asyncio.create_task(client.fetch_history())
+                try:
+                    await asyncio.wait_for(received.wait(), timeout=2)
+                    assert bytes(client._history_buffer) == chunk
+                    if cancel:
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+                    else:
+                        release_write.set()
+                        with pytest.raises(RuntimeError, match="write failed"):
+                            await task
+                    assert not client._history_active
+                    assert not client._history_buffer
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+        finally:
+            await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_aborted_fetch_ignores_late_data() -> None:
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_active = True
+    await client.stop_stream()
+    assert client._history_aborted
+    client._notification_handler(UUID_DATA, bytearray(b"late fragment"))
+    assert not client._history_buffer
