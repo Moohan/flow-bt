@@ -35,15 +35,28 @@ jobs:
       - name: Scan code health
         run: desloppify --lang python scan --path . --profile ci --no-badge
       - name: Report scores
+        shell: bash
         run: |
           desloppify --lang python status --json | tee desloppify-status.json
           python -m json.tool desloppify-status.json > /dev/null
-          {
-            echo '### Desloppify mechanical code health'
-            echo 'Report only: no minimum score or LLM review is required.'
-            echo
-            echo 'See the downloadable JSON artifact for scores and dimensions.'
-          } >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path('desloppify-status.json').read_text())
+          print('### Desloppify mechanical code health')
+          print(f"**Objective score: {report['objective_score']:.1f}/100**")
+          print()
+          print('| Dimension | Score |')
+          print('| --- | ---: |')
+          for name, dimension in report['dimension_scores'].items():
+              detectors = dimension.get('detectors', {})
+              if 'subjective_assessment' not in detectors:
+                  print(f"| {name} | {dimension['score']:.1f} |")
+          print()
+          print('Informational only; subjective assessments are excluded above.')
+          print('Full details: downloadable JSON artifact.')
+          PY
       - name: Upload code health snapshot
         uses: actions/upload-artifact@v7
         with:
