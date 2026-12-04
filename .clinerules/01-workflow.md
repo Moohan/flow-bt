@@ -12,12 +12,17 @@ PM updates it at the start and end of every session. Everyone else only moves
 their own tasks, and only todo->in-progress->in-review.
 
 ## Handoffs
-Each finished task leaves docs/handoffs/<ID>.md with: what was done, evidence
-(hex dumps, logs, links), files touched, open questions, suggested next tasks.
+Update canonical docs/research/ references, evidence index and dead-end register.
+Each task requires an evidence-linked review record (in its PR or a short
+handoff when working locally). Record the decision on the task board; do not
+duplicate canonical findings or leave obsolete plans as active instructions.
 
 ## Research artifacts
-Raw BLE captures go to tests/fixtures/*.hex (one notification per line, hex) plus
-notes in docs/research/. Researcher scripts live in research/ (never in src/).
+Raw BLE captures go to ignored research/captures/. Sanitised reviewed fixtures
+belong in tests/fixtures/*.hex. The current hex format is DATA-only for
+history (legacy live fixtures may hold COMMAND readings); it cannot represent
+interleaved characteristic-labelled events. Preserve the full ordered raw log
+and derive separate replay fixtures. Do not silently merge channels. Research scripts live in research/ (never in src/).
 
 ## Definition of done for a task
 Code: tests pass from fixtures only, `ruff check` + `mypy` clean.

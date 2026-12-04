@@ -104,38 +104,34 @@ exits 130.
   is no longer used.
 - **History fetch:** `01 05 00` on COMMAND starts the DATA stream; the device
   pushes DATA notifications in MTU-limited chunks. Pagination uses
-  `06 <4-byte cursor>`, but the cursor is an opaque device-issued token the
-  PC cannot synthesise — the client re-sends `01 05 00` when the flow stalls,
-  mirroring the app.
+  `06 <4-byte cursor>`, whose origin and derivation are unknown. The client retries
+  `01 05 00` when the flow stalls; this is not validated pagination.
 - **Live readings:** 7-byte packet `01 02 00 XX XX 00 00` on the COMMAND
   indication channel; PM2.5 = uint16 LE at offset 3 / 1000 µg/m³.
-- **History record layout** (`docs/research/history-record-layout.md`):
+- **Candidate history record layout** (`docs/research/history-record-layout.md`):
   `[type:1][timestamp:4 LE][value:4 LE float32][extra:N]`; timestamps are
   Unix-epoch seconds accepted in a dynamic plausibility window (floor Sept
   2020, +48 h future tolerance) so old captures keep parsing.
 
 ## Known limitations
 
-- History pagination cursors are opaque: they cannot be synthesised from the
-  PC side; stalled downloads are re-initiated with `01 05 00` rather than
-  paginated with a client-generated cursor.
+- History pagination parameters are opaque; their origin and derivation
+  remain unknown. Stall retries are not proven pagination.
 - `05 <LE-uint32>` COMMAND indications (captured values 13–717) are progress
   hints; their exact semantics are undetermined, so they are logged only and
   never used as a hard end-of-download signal.
 - Whether the AUTH ms field is UTC- or local-time-based is open (all captures
   are November UK, where they coincide).
-- Record type codes are **UNMAPPED** to channels/units — see research R14.
+- Record type codes are **UNMAPPED** to channels/units — see the research board.
 
-## Evidence
+## Evidence and research
 
-Protocol findings are documented with hex excerpts from real captures under
-`docs/research/`:
-
-- `docs/research/auth-value-structure.md` — AUTH time-payload model (R7/R13)
-- `docs/research/command-write-inventory.md` — command writes (R8/R10)
-- `docs/research/history-record-layout.md` — history record layout (R4)
-- `docs/research/r10_att_timeline.md` — R10 ATT-level reference sequence (R13)
-- `docs/handoffs/` — per-task handoffs with run logs and review findings
+Start with the [canonical protocol reference](docs/research/protocol.md),
+[AUTH evidence](docs/research/auth-value-structure.md),
+[history framing audit](docs/research/history-record-layout.md), and
+[failed experiments](docs/research/dead-ends.md). The
+[capture provenance index](docs/research/evidence.md) preserves links to
+historical reports and the [research board](docs/TASKS.md) tracks open work.
 
 Recorded notifications live in `tests/fixtures/*.hex` (no MACs or secrets).
 
