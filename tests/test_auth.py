@@ -8,6 +8,8 @@ See docs/research/auth-value-structure.md and docs/handoffs/R13.md.
 
 import struct
 
+import pytest
+
 from flow_bt.constants import build_auth_payload
 
 
@@ -73,3 +75,7 @@ class TestBuildAuthPayload:
         assert ms_today // 1000 == unix_seconds % 86400
 
 
+@pytest.mark.parametrize("timestamp", [-1, 2**32])
+def test_auth_timestamp_outside_wire_range(timestamp: int) -> None:
+    with pytest.raises(ValueError, match="unsigned 32-bit"):
+        build_auth_payload(timestamp)

@@ -1,7 +1,11 @@
 """Tests for protocol utilities."""
 
+import math
 import struct
 import time
+from datetime import UTC, datetime
+
+import pytest
 
 from flow_bt.protocol import decode_live_pm_value, parse_history_records
 
@@ -190,15 +194,20 @@ class TestParseHistoryRecords:
 
     def test_implausible_timestamp_skipped(self) -> None:
         """A valid type byte with an out-of-range timestamp is not a record."""
-        assert parse_history_records(_make_record(0x03, 0x00000000, 2.0)) == []
-        assert parse_history_records(_make_record(0x03, 0x70000000, 2.0)) == []
+        assert parse_history_records(
+            _make_record(0x03, 0x00000000, 2.0), ts_hi=0x6AF60000
+        ) == []
+        assert parse_history_records(
+            _make_record(0x03, 0x70000000, 2.0), ts_hi=0x6AF60000
+        ) == []
 
-    def test_truncated_trailing_bytes_skipped(self) -> None:
-        """Trailing bytes too short for a full header are skipped, not raised."""
+    def test_truncated_trailing_bytes_preserved_as_extra(self) -> None:
+        """An incomplete trailing candidate is retained in the last extra field."""
         valid = _make_record(0x03, 0x6AF1BAEF, 2.0, b"\x03\x03\x00\x00")
         records = parse_history_records(valid + b"\x03\xef\xba")
         assert len(records) == 1
         assert records[0].value == 2.0
+        assert records[0].extra == b"\x03\x03\x00\x00\x03\xef\xba"
 
     def test_extra_bytes_containing_fake_ts_do_not_split_record(self) -> None:
         """Bytes inside ``extra`` that look like type+ts do not start a record."""
@@ -303,8 +312,6 @@ class TestHistoryRecordFromFixture:
 
     def test_fixture_all_values_finite(self) -> None:
         """No record in the fixture decodes to a non-finite float32."""
-        import math
-
         stream = self._load_stream("history_appcapture_20261109.hex")
         records = parse_history_records(stream)
         assert all(math.isfinite(r.value) for r in records)
@@ -341,3 +348,52 @@ class TestHistoryRecordFromFixture:
         # Last record ends exactly at the end of the reassembled stream.
         last = records[-1]
         assert len(stream) - last.offset >= 9
+
+    def test_r10_capture_retains_baseline_heuristic(self) -> None:
+        """Pin the large, ambiguous capture, not a claim of true framing."""
+        stream = self._load_stream("history_r10_20261110_2044Z.hex")
+        upper = int(datetime(2026, 12, 6, tzinfo=UTC).timestamp())
+        records = parse_history_records(stream, ts_hi=upper)
+        assert len(stream) == 43_912
+        assert len(records) == 2_254
+        extreme = next(record for record in records if record.offset == 8654)
+        assert extreme.record_type == 0x02
+        assert extreme.timestamp == 1762957625
+        assert extreme.value == pytest.approx(1.122772146092776e25)
+        assert sum(b.timestamp < a.timestamp for a, b in zip(
+            records, records[1:]
+        )) == 156
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), -1.0])
+def test_legacy_live_invalid_values(value: float) -> None:
+    packet = bytearray(20)
+    struct.pack_into("<f", packet, 8, value)
+    assert decode_live_pm_value(bytes(packet)) is None
+
+
+def test_inverted_timestamp_bounds() -> None:
+    with pytest.raises(ValueError, match="ts_lo"):
+        parse_history_records(b"", ts_lo=10, ts_hi=9)
+
+
+def test_history_preserves_unverified_nonfinite_value() -> None:
+    # Do not discard raw candidate values based on unproven channel mappings.
+    raw = struct.pack("<BIf", 3, 1794226927, float("nan"))
+    records = parse_history_records(raw, ts_lo=1794226927, ts_hi=1794226927)
+    assert len(records) == 1
+    assert math.isnan(records[0].value)
+    assert records[0].offset == 0
+
+
+def test_overlapping_headers_keep_last_complete_candidate() -> None:
+    # Two valid zero-timestamp headers start one byte apart. The original
+    # heuristic drops the earlier candidate, not both or the later one.
+    data = bytes(10)
+    records = parse_history_records(data, ts_lo=0, ts_hi=0)
+    assert len(records) == 1
+    assert records[0].offset == 1
+    assert records[0].record_type == 0
+    assert records[0].timestamp == 0
+    assert records[0].value == 0.0
+    assert records[0].extra == b""

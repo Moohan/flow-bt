@@ -4,7 +4,7 @@ Handles both live PM2.5 packets (7-byte uint16 format observed on real
 hardware, plus a 20-byte float32 legacy format) and history records carried
 in DATA notifications.
 
-History record layout (research R4, MEDIUM confidence — see
+Candidate history record layout (research R4, MEDIUM confidence — see
 docs/research/history-record-layout.md):
 
     [type:1][timestamp:4 LE][value:4 LE float32][extra:N]
@@ -21,15 +21,17 @@ docs/research/history-record-layout.md):
 - ``extra`` (N >= 0 bytes): trailing bytes of uncertain meaning. The dominant
   record length is 13 bytes, i.e. N = 4 extra bytes.
 
-Records are variable-length and packed back-to-back inside DATA notifications.
-A record's extent runs from its type byte up to (but not including) the next
-record's type byte, or the end of the reassembled stream for the final record.
+The current heuristic treats candidate records as variable-length. It chooses
+boundaries at plausible subsequent headers; these may also occur inside a
+payload. Neither the true framing nor channel mappings are established.
 """
 from __future__ import annotations
 
+import math
 import struct
 import time
 from dataclasses import dataclass
+from itertools import chain, pairwise
 
 from .constants import (
     LIVE_7BYTE_FOOTER,
@@ -58,7 +60,8 @@ HISTORY_RECORD_TYPES: frozenset[int] = frozenset(
 HISTORY_TS_FLOOR: int = 1600000000  # September 2020 — fixed sane floor
 HISTORY_FUTURE_TOLERANCE_S: int = 48 * 3600  # records may carry future skew
 
-RECORD_HEADER_SIZE: int = 9  # type(1) + timestamp(4) + value(4)
+_HISTORY_HEADER = struct.Struct("<BIf")
+RECORD_HEADER_SIZE: int = _HISTORY_HEADER.size
 
 
 @dataclass
@@ -89,11 +92,12 @@ def parse_history_records(
 ) -> list[HistoryRecord]:
     """Parse history records from a reassembled stream of DATA notification bytes.
 
-    Scans *data* for record starts (a valid type byte followed by a LE uint32
-    timestamp in the plausible range), then slices each record from one start
-    to the next. Records are variable-length; the final record runs to the end
-    of *data*. Trailing bytes that do not contain a complete record header are
-    silently skipped rather than raised.
+    Scans *data* for candidate starts (a known type followed by a plausible
+    timestamp), then slices each candidate up to the next candidate or EOF.
+    Overlapping candidates discard the earlier one; bytes before the first
+    candidate are ignored. Trailing bytes are included in the last record's
+    extra field. False starts and malformed values are possible: this is a
+    heuristic, not a verified decoder. Retain raw bytes for reanalysis.
 
     Args:
         data: Reassembled bytes from one or more DATA notifications (handle
@@ -106,42 +110,37 @@ def parse_history_records(
     Returns:
         List of :class:`HistoryRecord` instances, in stream order. May be empty
         if *data* contains no recognizable records.
+
+    Raises:
+        ValueError: If the timestamp bounds are inverted.
     """
     if ts_lo is None:
         ts_lo = HISTORY_TS_FLOOR
     if ts_hi is None:
         ts_hi = int(time.time()) + HISTORY_FUTURE_TOLERANCE_S
 
+    if ts_lo > ts_hi:
+        raise ValueError("ts_lo must be less than or equal to ts_hi")
+
+    # Yield the same candidates as the original scanner without keeping an
+    # extra list of offsets proportional to the length of the download.
+    starts = (
+        offset
+        for offset in range(len(data) - RECORD_HEADER_SIZE + 1)
+        if data[offset] in HISTORY_RECORD_TYPES
+        and ts_lo <= struct.unpack_from("<I", data, offset + 1)[0] <= ts_hi
+    )
     records: list[HistoryRecord] = []
-    n = len(data)
-
-    # Locate every record start: valid type byte + plausible timestamp.
-    starts: list[int] = []
-    i = 0
-    while i <= n - RECORD_HEADER_SIZE:
-        if data[i] in HISTORY_RECORD_TYPES:
-            ts = struct.unpack_from("<I", data, i + 1)[0]
-            if ts_lo <= ts <= ts_hi:
-                starts.append(i)
-        i += 1
-
-    # Slice each record from its start to the next start (or end of stream).
-    for idx, start in enumerate(starts):
-        end = starts[idx + 1] if idx + 1 < len(starts) else n
-        rec_len = end - start
-        if rec_len < RECORD_HEADER_SIZE:
-            # Truncated header — not enough bytes for type+ts+value.
+    for start, end in pairwise(chain(starts, (len(data),))):
+        if end - start < RECORD_HEADER_SIZE:
             continue
-        record_type = data[start]
-        timestamp = struct.unpack_from("<I", data, start + 1)[0]
-        value = struct.unpack_from("<f", data, start + 5)[0]
-        extra = data[start + RECORD_HEADER_SIZE : end]
+        record_type, timestamp, value = _HISTORY_HEADER.unpack_from(data, start)
         records.append(
             HistoryRecord(
                 record_type=record_type,
                 timestamp=timestamp,
                 value=value,
-                extra=extra,
+                extra=data[start + RECORD_HEADER_SIZE : end],
                 offset=start,
             )
         )
@@ -165,25 +164,19 @@ def decode_live_pm_value(data: bytes) -> float | None:
         data: Live data packet bytes (7 or 20 bytes).
 
     Returns:
-        PM2.5 value in µg/m³, or None if decoding fails or the packet
-        does not match a known live-packet format.
+        PM2.5 value in µg/m³, or None for an unrecognised packet or a
+        nonfinite/negative legacy value.
     """
     if len(data) == LIVE_DATA_PACKET_SIZE:
-        # 20-byte packet: float32 LE at offset 8-11
-        try:
-            return float(struct.unpack("<f", data[8:12])[0])
-        except struct.error:
-            return None
+        # Legacy/synthetic packets have no validated header.
+        value = float(struct.unpack_from("<f", data, 8)[0])
+        return value if math.isfinite(value) and value >= 0 else None
 
-    if len(data) == LIVE_DATA_PACKET_SIZE_7BYTE:
-        # 7-byte packet: validate header/footer pattern, then
-        # uint16 LE PM2.5*1000 at offset 3-4
-        if data[0:3] != LIVE_7BYTE_HEADER or data[5:7] != LIVE_7BYTE_FOOTER:
-            return None
-        try:
-            pm_raw = int(struct.unpack("<H", data[3:5])[0])
-            return pm_raw / 1000.0
-        except struct.error:
-            return None
+    if (
+        len(data) == LIVE_DATA_PACKET_SIZE_7BYTE
+        and data[:3] == LIVE_7BYTE_HEADER
+        and data[5:] == LIVE_7BYTE_FOOTER
+    ):
+        return int(struct.unpack_from("<H", data, 3)[0]) / 1000.0
 
     return None
