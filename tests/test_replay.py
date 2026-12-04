@@ -155,7 +155,7 @@ async def test_replay_delivers_preloaded_notifications() -> None:
     client = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[payload])
     await client.connect()
 
-    def cb(sender: int, data: bytearray) -> None:
+    def cb(sender: int | str, data: bytearray) -> None:
         received.append(bytes(data))
 
     await client.start_notify(1, cb)
@@ -174,7 +174,7 @@ async def test_replay_inject_notification() -> None:
     client = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
     await client.connect()
 
-    def cb(sender: int, data: bytearray) -> None:
+    def cb(sender: int | str, data: bytearray) -> None:
         received.append(bytes(data))
 
     await client.start_notify(1, cb)
@@ -210,7 +210,7 @@ async def test_replay_stop_notify_cancels_delivery() -> None:
     client = ReplayBleakClient("AA:BB:CC:DD:EE:FF", notifications=[b"\x00" * 20])
     await client.connect()
 
-    def cb(sender: int, data: bytearray) -> None:
+    def cb(sender: int | str, data: bytearray) -> None:
         received.append(bytes(data))
 
     await client.start_notify(1, cb)
@@ -250,10 +250,6 @@ async def _run_client_with_replay(
 async def test_flow2client_live_stream_decodes_pm25() -> None:
     """Flow2Client decodes PM2.5 from live packets delivered via the replay backend.
 
-    Note: start_stream subscribes to both DATA and COMMAND, and the replay
-    backend delivers all notifications to every subscribed callback, so a
-    single packet may produce more than one callback.  We assert >= 1 and
-    that every delivered value matches.
     """
     received: list[tuple[str, float]] = []
 
@@ -268,8 +264,7 @@ async def test_flow2client_live_stream_decodes_pm25() -> None:
     await asyncio.sleep(0.2)
     await replay.disconnect()
 
-    assert len(received) >= 1
-    assert all(v == 12.5 for _, v in received)
+    assert received == [("live", 12.5)]
 
 
 @pytest.mark.asyncio
@@ -640,8 +635,7 @@ async def test_flow2client_live_stream_decodes_7byte_data_packet() -> None:
     await asyncio.sleep(0.2)
     await replay.disconnect()
 
-    assert len(received) >= 1
-    assert all(abs(v - 14.976) < 0.001 for _, v in received)
+    assert received == [("live", 14.976)]
 
 
 @pytest.mark.asyncio
@@ -652,10 +646,6 @@ async def test_flow2client_command_indication_decodes_7byte_live() -> None:
     indication channel.  Previously _command_handler dropped all COMMAND
     indications, so live readings on that channel were missed entirely.
 
-    Note: start_stream subscribes to both DATA and COMMAND, and the replay
-    backend delivers all notifications to every subscribed callback, so a
-    single packet may produce more than one callback.  We assert >= 1 and
-    that every delivered value matches.
     """
     received: list[tuple[str, float]] = []
 
@@ -664,19 +654,20 @@ async def test_flow2client_command_indication_decodes_7byte_live() -> None:
             received.append((msg_type, payload))  # type: ignore[arg-type]
 
     pkt = bytes([0x01, 0x02, 0x00, 0xC0, 0x84, 0x00, 0x00])  # 33.984 µg/m³
-    replay = await _run_client_with_replay([pkt], on_data)
-
-    # Additionally route directly to the COMMAND handler (as bleak would for
-    # an indication on the COMMAND characteristic) to confirm it decodes live.
+    replay = ReplayBleakClient(
+        "AA:BB:CC:DD:EE:FF", notifications=[(UUID_COMMAND, pkt)]
+    )
     client = Flow2Client("AA:BB:CC:DD:EE:FF")
-    client._data_callback = on_data
-    client._command_handler(36, bytearray(pkt))
+    with patch("flow_bt.client.BleakClient", return_value=replay), patch.object(
+        client, "_notification_handler"
+    ) as data_handler:
+        await client.connect()
+        await client.start_stream(on_data)
+        await asyncio.sleep(0.2)
+        await client.disconnect()
+        data_handler.assert_not_called()
 
-    await asyncio.sleep(0.2)
-    await replay.disconnect()
-
-    assert len(received) >= 1
-    assert all(abs(v - 33.984) < 0.001 for _, v in received)
+    assert received == [("live", 33.984)]
 
 
 @pytest.mark.asyncio
@@ -721,9 +712,7 @@ async def test_history_preserves_short_and_live_shaped_data() -> None:
         while not any(w[1] == CMD_FETCH_HISTORY for w in replay.writes):
             await asyncio.sleep(0.005)
         for chunk in chunks:
-            # Call DATA directly: the replay backend currently broadcasts to
-            # both characteristic callbacks.
-            client._notification_handler(0, bytearray(chunk))
+            replay.inject_notification(chunk, UUID_DATA)
 
     with patch("flow_bt.client.BleakClient", return_value=replay):
         await client.connect()
@@ -740,6 +729,82 @@ async def test_history_preserves_short_and_live_shaped_data() -> None:
         ("history", b"".join(chunks))
     ]
     assert not client._history_active
+
+
+@pytest.mark.asyncio
+async def test_replay_routes_and_unsubscribes_individual_characteristics() -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    received: list[tuple[int | str, bytes]] = []
+
+    def data_callback(sender: int | str, data: bytearray) -> None:
+        assert sender == UUID_DATA
+        received.append((UUID_DATA, bytes(data)))
+
+    def command_callback(sender: int | str, data: bytearray) -> None:
+        assert sender == UUID_COMMAND
+        received.append((UUID_COMMAND, bytes(data)))
+
+    await replay.connect()
+    try:
+        await replay.start_notify(UUID_DATA, data_callback)
+        await replay.start_notify(UUID_COMMAND, command_callback)
+        replay.inject_notification(b"data", UUID_DATA)
+        replay.inject_notification(b"command", UUID_COMMAND)
+        await asyncio.sleep(0.1)
+        await replay.stop_notify(UUID_DATA)
+        replay.inject_notification(b"ignored", UUID_DATA)
+        replay.inject_notification(b"still subscribed", UUID_COMMAND)
+        await asyncio.sleep(0.1)
+    finally:
+        await replay.disconnect()
+
+    assert received == [
+        (UUID_DATA, b"data"),
+        (UUID_COMMAND, b"command"),
+        (UUID_COMMAND, b"still subscribed"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replay_drops_stale_subscription_packets() -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    received: list[bytes] = []
+    await replay.connect()
+    await replay.start_notify(UUID_DATA, lambda s, d: None)
+    await replay.start_notify(UUID_COMMAND, lambda s, d: None)
+    replay.inject_notification(b"stale", UUID_DATA)
+    await replay.stop_notify(UUID_DATA)
+    await replay.start_notify(UUID_DATA, lambda s, d: received.append(bytes(d)))
+    replay.inject_notification(b"fresh", UUID_DATA)
+    await asyncio.sleep(0.1)
+    await replay.stop_notify(UUID_DATA)
+    await replay.stop_notify(UUID_COMMAND)
+    assert replay._notify_task is None
+    await replay.disconnect()
+    assert received == [b"fresh"]
+
+
+@pytest.mark.asyncio
+async def test_replay_callback_failure_allows_reconnect() -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    received: list[bytes] = []
+
+    def fail(sender: int | str, data: bytearray) -> None:
+        raise RuntimeError("callback failure")
+
+    await replay.connect()
+    await replay.start_notify(UUID_DATA, fail)
+    replay.inject_notification(b"fail", UUID_DATA)
+    await asyncio.sleep(0.1)
+    await replay.disconnect()
+    assert replay._notify_task is None
+    assert not replay.subscriptions
+    await replay.connect()
+    await replay.start_notify(UUID_DATA, lambda s, d: received.append(bytes(d)))
+    replay.inject_notification(b"fresh", UUID_DATA)
+    await asyncio.sleep(0.1)
+    await replay.disconnect()
+    assert received == [b"fresh"]
 
 
 @pytest.mark.asyncio

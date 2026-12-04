@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 logger = logging.getLogger(__name__)
 
 # bleak-style notification callback: (characteristic_handle, data)
-NotifyCallback = Callable[[int, bytearray], None]
+Characteristic = int | str
+NotifyCallback = Callable[[Characteristic, bytearray], None]
 
 
 class ReplayBleakClient:
@@ -28,7 +29,7 @@ class ReplayBleakClient:
     def __init__(
         self,
         address: str,
-        notifications: list[bytes] | None = None,
+        notifications: Sequence[bytes | tuple[Characteristic, bytes]] | None = None,
         *,
         connect_delay: float = 0.0,
     ) -> None:
@@ -36,9 +37,8 @@ class ReplayBleakClient:
 
         Args:
             address: Bluetooth MAC address (stored, never used for real I/O).
-            notifications: Optional list of byte payloads to deliver as
-                notifications after connect.  If None, no notifications are
-                delivered — matching the empty research fixtures.
+            notifications: Byte payloads (first subscription) or tagged
+                (characteristic, payload) pairs in capture order.
             connect_delay: Artificial delay (seconds) before connect completes,
                 useful for testing connection timeouts.
         """
@@ -46,12 +46,17 @@ class ReplayBleakClient:
         self._notifications = list(notifications or [])
         self._connect_delay = connect_delay
         self._connected = False
-        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[Characteristic, int, bytes]] = (
+            asyncio.Queue()
+        )
         self._notify_task: asyncio.Task[None] | None = None
-        self._callbacks: list[NotifyCallback] = []
-        self._queue_primed = False
-        self._writes: list[tuple[int, bytes, bool]] = []
-        self._subscriptions: list[int] = []
+        self._callbacks: dict[Characteristic, tuple[int, NotifyCallback]] = {}
+        self._generation = 0
+        self._next_preloaded = 0
+        self._first_subscription: Characteristic | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._writes: list[tuple[Characteristic, bytes, bool]] = []
+        self._subscriptions: list[Characteristic] = []
         self._lock = asyncio.Lock()
 
     @property
@@ -60,58 +65,79 @@ class ReplayBleakClient:
         return self._connected
 
     @property
-    def writes(self) -> list[tuple[int, bytes, bool]]:
+    def writes(self) -> list[tuple[Characteristic, bytes, bool]]:
         """Return all recorded characteristic writes (handle, data, response)."""
         return list(self._writes)
 
     @property
-    def subscriptions(self) -> list[int]:
+    def subscriptions(self) -> list[Characteristic]:
         """Return all subscribed characteristic handles (in order)."""
         return list(self._subscriptions)
 
     async def connect(self) -> None:
         """Simulate connecting to the device."""
-        if self._connect_delay > 0:
-            await asyncio.sleep(self._connect_delay)
-        self._connected = True
-        logger.info("[replay] Connected to %s", self.address)
+        async with self._lifecycle_lock:
+            if self._connect_delay > 0:
+                await asyncio.sleep(self._connect_delay)
+            self._connected = True
+            logger.info("[replay] Connected to %s", self.address)
 
     async def disconnect(self) -> None:
         """Simulate disconnecting from the device."""
-        self._stop_notify_task()
-        self._connected = False
-        logger.info("[replay] Disconnected from %s", self.address)
+        async with self._lifecycle_lock:
+            self._connected = False
+            try:
+                await self._stop_notify_task()
+            finally:
+                self._callbacks.clear()
+                self._subscriptions.clear()
+                self._queue = asyncio.Queue()
+                self._next_preloaded = 0
+                self._first_subscription = None
+            logger.info("[replay] Disconnected from %s", self.address)
 
     async def start_notify(
-        self, characteristic: int, callback: NotifyCallback
+        self, characteristic: Characteristic, callback: NotifyCallback
     ) -> None:
-        """Begin delivering queued notifications to *callback*.
+        """Register an independent characteristic subscription."""
+        async with self._lifecycle_lock:
+            if not self._connected:
+                raise RuntimeError("Client not connected")
+            self._generation += 1
+            self._callbacks[characteristic] = (self._generation, callback)
+            if characteristic not in self._subscriptions:
+                self._subscriptions.append(characteristic)
+            if self._first_subscription is None:
+                self._first_subscription = characteristic
+            if self._notify_task is None or self._notify_task.done():
+                await self._stop_notify_task()
+                self._notify_task = asyncio.create_task(self._notify_loop())
+            self._prime_notifications()
 
-        Multiple characteristics may be subscribed; each callback is
-        registered and all pre-loaded notifications are delivered to all
-        callbacks (queued only once).
+    def _prime_notifications(self) -> None:
+        """Queue the next captured packet only once its channel is subscribed."""
+        while self._next_preloaded < len(self._notifications):
+            item = self._notifications[self._next_preloaded]
+            if isinstance(item, bytes):
+                characteristic, payload = self._first_subscription, item
+            else:
+                characteristic, payload = item
+            if characteristic is None or characteristic not in self._callbacks:
+                break
+            self.inject_notification(payload, characteristic)
+            self._next_preloaded += 1
 
-        Args:
-            characteristic: Characteristic handle (ignored, recorded only).
-            callback: Function called with ``(handle, data)`` for each
-                notification.
-        """
-        if not self._connected:
-            raise RuntimeError("Client not connected")
-        self._callbacks.append(callback)
-        self._subscriptions.append(characteristic)
-        if self._notify_task is None:
-            self._notify_task = asyncio.create_task(self._notify_loop(characteristic))
-            # Prime the queue with any pre-loaded notifications (once only)
-            for payload in self._notifications:
-                self._queue.put_nowait(payload)
-
-    async def stop_notify(self, characteristic: int) -> None:
-        """Stop delivering notifications."""
-        self._stop_notify_task()
+    async def stop_notify(self, characteristic: Characteristic) -> None:
+        """Unsubscribe only the specified characteristic."""
+        async with self._lifecycle_lock:
+            self._callbacks.pop(characteristic, None)
+            if characteristic in self._subscriptions:
+                self._subscriptions.remove(characteristic)
+            if not self._callbacks:
+                await self._stop_notify_task()
 
     async def write_gatt_char(
-        self, characteristic: int, data: bytes, response: bool = True
+        self, characteristic: Characteristic, data: bytes, response: bool = True
     ) -> None:
         """Record a characteristic write (no real I/O)."""
         async with self._lock:
@@ -123,32 +149,35 @@ class ReplayBleakClient:
             response,
         )
 
-    async def read_gatt_char(self, characteristic: int) -> bytes:
+    async def read_gatt_char(self, characteristic: Characteristic) -> bytes:
         """Return an empty byte string for any read (no real device state)."""
         return b""
 
-    def inject_notification(self, data: bytes) -> None:
-        """Push a notification payload into the delivery queue (test helper)."""
-        self._queue.put_nowait(bytes(data))
+    def inject_notification(
+        self, data: bytes, characteristic: Characteristic | None = None
+    ) -> None:
+        """Queue a payload for one characteristic, defaulting to the first."""
+        if characteristic is None:
+            if not self._subscriptions:
+                return
+            characteristic = self._subscriptions[0]
+        subscription = self._callbacks.get(characteristic)
+        if subscription is not None:
+            generation, _ = subscription
+            self._queue.put_nowait((characteristic, generation, bytes(data)))
 
-    async def _notify_loop(self, characteristic: int) -> None:
-        """Internal task: pull from the queue and invoke the callback."""
-        try:
-            while self._connected:
-                try:
-                    payload = await asyncio.wait_for(self._queue.get(), timeout=0.5)
-                except TimeoutError:
-                    continue
-                for callback in self._callbacks:
-                    callback(characteristic, bytearray(payload))
-        except asyncio.CancelledError:
-            logger.debug("[replay] Notify loop cancelled")
-            raise
+    async def _notify_loop(self) -> None:
+        """Deliver only to the subscription active when a packet was queued."""
+        while self._connected:
+            characteristic, generation, payload = await self._queue.get()
+            subscription = self._callbacks.get(characteristic)
+            if subscription is not None and subscription[0] == generation:
+                subscription[1](characteristic, bytearray(payload))
 
-    def _stop_notify_task(self) -> None:
-        if self._notify_task is not None:
-            self._notify_task.cancel()
-            self._notify_task = None
-        self._callbacks.clear()
-        self._subscriptions.clear()
-        self._queue_primed = False
+    async def _stop_notify_task(self) -> None:
+        task, self._notify_task = self._notify_task, None
+        if task is not None:
+            task.cancel()
+            result = (await asyncio.gather(task, return_exceptions=True))[0]
+            if isinstance(result, Exception):
+                logger.warning("[replay] Notification callback failed: %s", result)
