@@ -38,8 +38,13 @@ def build_auth_payload(unix_seconds: int) -> bytes:
     Returns:
         8-byte AUTH payload ready to write to the AUTH characteristic as a
         Write Request.
+
+    Raises:
+        ValueError: If unix_seconds is outside the unsigned 32-bit range.
     """
-    ms_today = int((unix_seconds % 86400) * 1000)
+    if not 0 <= unix_seconds <= 0xFFFFFFFF:
+        raise ValueError("unix_seconds must fit an unsigned 32-bit integer")
+    ms_today = (unix_seconds % 86400) * 1000
     return struct.pack("<II", unix_seconds, ms_today)
 
 # Commands
