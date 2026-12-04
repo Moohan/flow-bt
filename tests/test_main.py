@@ -1,5 +1,6 @@
 """Tests for CLI entry point."""
 
+import asyncio
 import contextlib
 import json
 import sys
@@ -9,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from bleak import BleakError
 
-from flow_bt.__main__ import _write_csv, _write_json, main
+from flow_bt.__main__ import _write_csv, _write_json, main, read_live
 from flow_bt.exceptions import Flow2ConnectionError
 from flow_bt.protocol import HistoryRecord
 
@@ -243,3 +244,16 @@ def test_main_read_keyboard_interrupt_exits_130() -> None:
 
         assert exc_info.value.code == 130
         mock_client_instance.disconnect.assert_called_once()
+
+@pytest.mark.asyncio
+async def test_read_cancellation_disconnects() -> None:
+    with patch("flow_bt.__main__.Flow2Client") as mock_client:
+        transport = mock_client.return_value
+        transport.connect = AsyncMock()
+        transport.start_stream = AsyncMock(side_effect=asyncio.CancelledError)
+        transport.disconnect = AsyncMock()
+
+        with pytest.raises(asyncio.CancelledError):
+            await read_live("AA:BB:CC:DD:EE:FF", 10)
+
+        transport.disconnect.assert_awaited_once()
