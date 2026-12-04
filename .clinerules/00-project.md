@@ -4,7 +4,7 @@ Python package (`src/` layout, bleak-based) that connects to a Plume Labs Flow 2
 air-quality sensor over BLE, downloads its stored history, and parses it.
 
 ## Stack
-- Python >=3.9, bleak>=0.22, pytest + pytest-asyncio, src layout (`src/flow_bt/`)
+- Python >=3.11, bleak>=0.19, pytest + pytest-asyncio, src layout (`src/flow_bt/`)
 - Package: flow-bt; CLI entry point `flow-bt` (`flow_bt.__main__:main`)
 
 ## Runtime environment (this machine)

@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from bleak import BleakError, BleakScanner
 
@@ -167,7 +167,7 @@ def _write_csv(records: list[HistoryRecord], out_path: Path) -> None:
         )
         for r in records:
             ts_iso = (
-                datetime.fromtimestamp(r.timestamp, tz=timezone.utc).isoformat()
+                datetime.fromtimestamp(r.timestamp, tz=UTC).isoformat()
                 if r.timestamp
                 else ""
             )
@@ -188,7 +188,7 @@ def _write_json(records: list[HistoryRecord], out_path: Path) -> None:
     data = []
     for r in records:
         ts_iso = (
-            datetime.fromtimestamp(r.timestamp, tz=timezone.utc).isoformat()
+            datetime.fromtimestamp(r.timestamp, tz=UTC).isoformat()
             if r.timestamp
             else ""
         )

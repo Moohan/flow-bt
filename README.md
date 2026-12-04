@@ -8,6 +8,8 @@ notifications into the client exactly as bleak would.
 
 ## Installation
 
+Python 3.11 or later is required; CI tests Python 3.11–3.14.
+
 ```bash
 pip install flow-bt
 ```

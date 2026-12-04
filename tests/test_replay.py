@@ -12,7 +12,7 @@ import asyncio
 import struct
 import time
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable
 from unittest.mock import patch
 
 import pytest

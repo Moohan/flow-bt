@@ -12,8 +12,11 @@ repos:
         additional_dependencies: []
         args: [--ignore-missing-imports]
 
-  - repo: https://github.com/pytest-dev/pytest
-    rev: v9.0.2
+  - repo: local
     hooks:
       - id: pytest
-        additional_dependencies: [pytest-asyncio]
+        name: pytest
+        entry: python -m pytest
+        language: system
+        pass_filenames: false
+        types: [python]
