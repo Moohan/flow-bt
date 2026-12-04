@@ -1,0 +1,53 @@
+name: Desloppify
+
+on:
+  push:
+    branches: [main, agent-harness]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-ci.txt
+      - name: Install scanner and project dependencies
+        run: |
+          python -m pip install -r requirements-ci.txt
+          python -m pip install -e ".[dev]"
+      - name: Scan code health
+        run: desloppify --lang python scan --path . --profile ci --no-badge
+      - name: Report scores
+        run: |
+          desloppify --lang python status --json | tee desloppify-status.json
+          python -m json.tool desloppify-status.json > /dev/null
+          {
+            echo '### Desloppify mechanical code health'
+            echo 'Report only: no minimum score or LLM review is required.'
+            echo
+            echo 'See the downloadable JSON artifact for scores and dimensions.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload code health snapshot
+        uses: actions/upload-artifact@v7
+        with:
+          name: desloppify-status
+          path: desloppify-status.json
+          if-no-files-found: error
+          retention-days: 30
