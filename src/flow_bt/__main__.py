@@ -7,14 +7,18 @@ import asyncio
 import csv
 import json
 import logging
+import math
 import os
 import sys
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+
 from bleak import BleakError, BleakScanner
 
 from flow_bt.client import Flow2Client
 from flow_bt.exceptions import Flow2ConnectionError, NotConnectedError
+from flow_bt.history import HistoryTermination
 from flow_bt.protocol import HistoryRecord, parse_history_records
 
 logger = logging.getLogger(__name__)
@@ -39,6 +43,9 @@ async def discover(timeout: float = 20.0) -> None:
     try:
         print(f"Searching for Flow devices (timeout {timeout:.0f}s)...")
         devices = await BleakScanner.discover(timeout=timeout)
+    except BleakError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrupted.")
         sys.exit(130)
@@ -77,7 +84,9 @@ async def read_live(address: str, duration: int) -> None:
         await _safe_disconnect(client)
 
 
-async def read_history(address: str, out: str) -> None:
+async def read_history(
+    address: str, out: str, *, allow_partial: bool = False
+) -> None:
     """Download history from a device and write it to CSV or JSON.
 
     Connects, authenticates, subscribes to DATA + COMMAND, triggers a history
@@ -92,31 +101,25 @@ async def read_history(address: str, out: str) -> None:
         address: Bluetooth MAC address of the Flow 2 device.
         out: Output file path. Suffix ``.json`` writes JSON; anything else
             writes CSV.
+        allow_partial: Permit export after a deadline or disconnection.
     """
     # Fail fast: validate the output path is writable before we connect.
     out_path = Path(out)
-    parent = out_path.parent if str(out_path.parent) else Path(".")
-    if not parent.exists():
+    parent = out_path.parent
+    if not parent.is_dir():
         print(f"Error: output directory does not exist: {parent}", file=sys.stderr)
         sys.exit(1)
-    if not os.access(parent, os.W_OK):
+    if out_path.is_dir() or not os.access(parent, os.W_OK):
         print(f"Error: output path is not writable: {out_path}", file=sys.stderr)
         sys.exit(1)
 
     client = Flow2Client(address)
-    history_data: bytearray = bytearray()
-
-    def on_data(msg_type: str, payload: object) -> None:
-        nonlocal history_data
-        if msg_type == "history" and isinstance(payload, (bytes, bytearray)):
-            # Keep the latest delivery: fetch_history() sends the complete
-            # reassembled buffer as the final callback.
-            history_data = bytearray(payload)
-
     try:
         await client.connect()
-        await client.start_stream(on_data)
-        await client.fetch_history()
+        # Preserve the verified activation sequence; export only the result,
+        # not the stream callbacks (which can contain individual fragments).
+        await client.start_stream(lambda msg_type, payload: None)
+        result = await client.fetch_history()
     except KeyboardInterrupt:
         print("\nInterrupted.")
         sys.exit(130)
@@ -126,26 +129,52 @@ async def read_history(address: str, out: str) -> None:
     finally:
         await _safe_disconnect(client)
 
-    if not history_data:
-        print("No history data received from device.")
-        return
+    if result.termination is not HistoryTermination.SILENCE:
+        print(
+            f"Warning: history attempt ended by {result.termination}; "
+            f"{len(result.data)} bytes received.",
+            file=sys.stderr,
+        )
+        if not allow_partial:
+            print("Use --allow-partial to export such data.", file=sys.stderr)
+            sys.exit(1)
 
-    records: list[HistoryRecord] = parse_history_records(bytes(history_data))
+    if not result.data:
+        print("No history data received from device.", file=sys.stderr)
+        sys.exit(1)
+
+    records = parse_history_records(result.data)
     if not records:
-        print("No history records could be parsed from the received data.")
-        return
+        print("No history records could be parsed.", file=sys.stderr)
+        sys.exit(1)
 
-    print(f"Parsed {len(records)} history records from {len(history_data)} bytes.")
+    print(f"Parsed {len(records)} history records from {len(result.data)} bytes.")
+    print("History framing and completeness are not verified.", file=sys.stderr)
 
-    if out_path.suffix.lower() == ".json":
-        _write_json(records, out_path)
-    else:
-        _write_csv(records, out_path)
+    try:
+        _write_history_atomic(records, out_path)
+    except OSError as e:
+        print(f"Error writing history: {e}", file=sys.stderr)
+        sys.exit(1)
 
     print(
         f"History written to {out_path} "
         f"({out_path.stat().st_size} bytes)."
     )
+
+
+def _write_history_atomic(records: list[HistoryRecord], out_path: Path) -> None:
+    """Replace the destination only after a complete successful write."""
+    with tempfile.NamedTemporaryFile(dir=out_path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        if out_path.suffix.lower() == ".json":
+            _write_json(records, temporary)
+        else:
+            _write_csv(records, temporary)
+        temporary.replace(out_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _write_csv(records: list[HistoryRecord], out_path: Path) -> None:
@@ -174,7 +203,7 @@ def _write_csv(records: list[HistoryRecord], out_path: Path) -> None:
                     f"0x{r.record_type:02x}",
                     r.timestamp,
                     ts_iso,
-                    f"{r.value:.6f}",
+                    f"{r.value:.6f}" if math.isfinite(r.value) else "",
                     r.extra.hex(),
                 ]
             )
@@ -196,13 +225,27 @@ def _write_json(records: list[HistoryRecord], out_path: Path) -> None:
                 "record_type_hex": f"0x{r.record_type:02x}",
                 "timestamp": r.timestamp,
                 "timestamp_iso": ts_iso,
-                "value": r.value,
+                "value": r.value if math.isfinite(r.value) else None,
                 "extra_hex": r.extra.hex(),
             }
         )
     with out_path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=2, allow_nan=False)
         f.write("\n")
+
+
+def _nonnegative_duration(value: str) -> int:
+    duration = int(value)
+    if duration < 0:
+        raise argparse.ArgumentTypeError("duration must be non-negative")
+    return duration
+
+
+def _positive_timeout(value: str) -> float:
+    timeout = float(value)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be finite and positive")
+    return timeout
 
 
 def main() -> None:
@@ -219,7 +262,7 @@ def main() -> None:
     )
     discover_parser.add_argument(
         "--timeout",
-        type=float,
+        type=_positive_timeout,
         default=20.0,
         help="Scan duration in seconds (default: 20; advertising is intermittent)",
     )
@@ -228,7 +271,8 @@ def main() -> None:
     read_parser = subparsers.add_parser("read", help="Read live data from a device")
     read_parser.add_argument("address", help="MAC address or UUID of the device")
     read_parser.add_argument(
-        "--duration", type=int, default=30, help="Duration to stream data in seconds"
+        "--duration", type=_nonnegative_duration, default=30,
+        help="Duration to stream data in seconds"
     )
 
     # History command
@@ -242,6 +286,11 @@ def main() -> None:
         help="Output file path (.json for JSON, anything else for CSV)",
     )
 
+    history_parser.add_argument(
+        "--allow-partial", action="store_true",
+        help="Allow export after a deadline or unexpected disconnection",
+    )
+
     args = parser.parse_args()
 
     try:
@@ -250,7 +299,9 @@ def main() -> None:
         elif args.command == "read":
             asyncio.run(read_live(args.address, args.duration))
         elif args.command == "history":
-            asyncio.run(read_history(args.address, args.out))
+            asyncio.run(read_history(
+                args.address, args.out, allow_partial=args.allow_partial
+            ))
         else:
             parser.print_help()
     except KeyboardInterrupt:
