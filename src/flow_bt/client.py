@@ -64,11 +64,15 @@ class Flow2Client:
         # DATA notify + COMMAND indicate are subscribed (CCCD configured) so
         # that Write-With-Response to the COMMAND characteristic is accepted.
         # Renewed on every connect; reset on disconnect.
-        self._subscribed: bool = False
+        self._subscriptions: set[str] = set()
+        self._lifecycle_lock = asyncio.Lock()
+        self._authenticated = False
+        self._cleanup_timeout = 10.0
 
         # History download state
         self._history_active = False
         self._history_attempted = False
+        self._history_aborted = False
         self._history_buffer = bytearray()
         self._history_complete = asyncio.Event()
         self._last_history_time: float | None = None
@@ -82,14 +86,44 @@ class Flow2Client:
         # so it is logged only -- never used as a hard end signal.
         self._last_status_indication: int | None = None
 
+    @property
+    def _subscribed(self) -> bool:
+        return {UUID_DATA, UUID_COMMAND} <= self._subscriptions
+
+    async def _subscribe(self) -> None:
+        assert self.client is not None
+        if UUID_DATA not in self._subscriptions:
+            await self.client.start_notify(
+                UUID_DATA, self._notification_handler  # type: ignore[arg-type]
+            )
+            self._subscriptions.add(UUID_DATA)
+        if UUID_COMMAND not in self._subscriptions:
+            await self.client.start_notify(
+                UUID_COMMAND, self._command_handler  # type: ignore[arg-type]
+            )
+            self._subscriptions.add(UUID_COMMAND)
+
     async def connect(self) -> None:
+        """Connect and authenticate, restoring missing subscriptions if needed."""
+        async with self._lifecycle_lock:
+            await self._connect()
+
+    async def _connect(self) -> None:
         """Connect to the device and perform authentication.
 
         Raises:
             Flow2ConnectionError: If connection fails
             AuthWriteError: If the time-payload AUTH write fails
         """
-        logger.info(f"Connecting to {self.address}...")
+        if self.client and self.client.is_connected:
+            if self._authenticated:
+                await self._subscribe()
+                return
+            await self._disconnect()
+
+        self._subscriptions.clear()
+        self._authenticated = False
+        logger.info("Connecting to Flow device...")
         try:
             self.client = BleakClient(self.address, timeout=20.0)
             await self.client.connect()
@@ -100,15 +134,7 @@ class Flow2Client:
             # rejects Write-With-Response with ATT 0xFD
             # ("CCCD Improperly Configured") until notifications are enabled --
             # the proven R13 sequence subscribes first, then writes AUTH/02/03.
-            logger.info("Subscribing to data notifications...")
-            await self.client.start_notify(
-                UUID_DATA, self._notification_handler  # type: ignore[arg-type]
-            )
-            logger.info("Subscribing to command indications...")
-            await self.client.start_notify(
-                UUID_COMMAND, self._command_handler  # type: ignore[arg-type]
-            )
-            self._subscribed = True
+            await self._subscribe()
 
             # Authenticate with a fresh time-payload AUTH value (R13 model).
             # Sample the clock once so both AUTH fields refer to the same
@@ -140,32 +166,43 @@ class Flow2Client:
             await self.client.write_gatt_char(
                 UUID_COMMAND, CMD_STATUS_PREAMBLE, response=True
             )
+            self._authenticated = True
 
-        except AuthWriteError:
-            # AUTH-write failure: clean up the half-open connection and let the
-            # AuthWriteError propagate (it subclasses Flow2ConnectionError).
-            if self.client:
-                await self.client.disconnect()
+        except (AuthWriteError, asyncio.CancelledError):
+            await self._cleanup_failed_connection()
             raise
         except Exception as e:
-            logger.error(f"Connection failed: {e}")
-            if self.client:
-                await self.client.disconnect()
+            await self._cleanup_failed_connection()
             raise Flow2ConnectionError(
                 f"Could not connect to {self.address}: {e}"
             ) from e
 
+    async def _cleanup_failed_connection(self) -> None:
+        """Release a partially opened connection without masking its error."""
+        try:
+            await self._disconnect()
+        except Exception:
+            logger.warning("Cleanup after connection failure failed", exc_info=True)
+
     async def disconnect(self) -> None:
         """Stop streaming and disconnect from the device."""
-        if self.is_streaming:
-            await self.stop_stream()
+        async with self._lifecycle_lock:
+            await self._disconnect()
 
-        if self.client and self.client.is_connected:
-            logger.info("Disconnecting...")
-            await self.client.disconnect()
-            logger.info("Disconnected.")
-
-        self._subscribed = False
+    async def _disconnect(self) -> None:
+        try:
+            await self._stop_stream()
+        finally:
+            self._authenticated = False
+            try:
+                if self.client and self.client.is_connected:
+                    async with asyncio.timeout(self._cleanup_timeout):
+                        await self.client.disconnect()
+            finally:
+                if self.client and not self.client.is_connected:
+                    self.client = None
+                    self._subscriptions.clear()
+                self._data_callback = None
 
     async def read_battery(self) -> int | None:
         """Read the battery level from the device.
@@ -189,6 +226,11 @@ class Flow2Client:
             return None
 
     async def start_stream(self, callback: DataCallback) -> None:
+        """Start streaming, serialised with connection and shutdown operations."""
+        async with self._lifecycle_lock:
+            await self._start_stream(callback)
+
+    async def _start_stream(self, callback: DataCallback) -> None:
         """Start data streaming and keep-alive loop.
 
         Args:
@@ -203,57 +245,57 @@ class Flow2Client:
         if not self.client or not self.client.is_connected:
             raise NotConnectedError("Client not connected.")
 
+        if self.is_streaming:
+            self._data_callback = callback
+            return
+
         self._data_callback = callback
+        try:
+            await self._subscribe()
+            await self.client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
+        except (Exception, asyncio.CancelledError):
+            self._data_callback = None
+            await self._unsubscribe()
+            raise
+
+        # Start keep-alive loop only after activation succeeds.
         self.is_streaming = True
-
-        # Subscribe if connect() has not already done so (connect() subscribes
-        # before the AUTH/02/03 writes; subscriptions are renewed on every
-        # connect and reset on disconnect).
-        if not self._subscribed:
-            logger.info("Subscribing to data notifications...")
-            await self.client.start_notify(
-                UUID_DATA, self._notification_handler  # type: ignore[arg-type]
-            )
-            logger.info("Subscribing to command indications...")
-            await self.client.start_notify(
-                UUID_COMMAND, self._command_handler  # type: ignore[arg-type]
-            )
-            self._subscribed = True
-
-        logger.info("Sending activation command...")
-        await self.client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
-
-        # Start keep-alive loop
         self._keep_alive_task = asyncio.create_task(self._keep_alive_loop())
         logger.info("Streaming started.")
 
     async def stop_stream(self) -> None:
-        """Stop data streaming."""
-        if not self.is_streaming:
+        """Stop streaming and release subscriptions."""
+        async with self._lifecycle_lock:
+            await self._stop_stream()
+
+    async def _unsubscribe(self) -> None:
+        if not self.client or not self.client.is_connected:
+            self._subscriptions.clear()
             return
+        for characteristic in tuple(self._subscriptions):
+            try:
+                async with asyncio.timeout(self._cleanup_timeout):
+                    await self.client.stop_notify(characteristic)
+            except Exception:
+                logger.warning("Error stopping %s notifications", characteristic,
+                               exc_info=True)
+            else:
+                self._subscriptions.discard(characteristic)
 
+    async def _stop_stream(self) -> None:
         self.is_streaming = False
-        if self._keep_alive_task:
-            self._keep_alive_task.cancel()
-            try:
-                await self._keep_alive_task
-            except asyncio.CancelledError:
-                # Task was explicitly cancelled above; this exception is expected
-                logger.debug("Keep-alive task was cancelled as expected")
-            self._keep_alive_task = None
-
-        if self.client and self.client.is_connected:
-            try:
-                await self.client.stop_notify(UUID_DATA)
-            except Exception as e:
-                # Cleanup may fail if connection broken; intentional suppression
-                logger.warning(f"Error stopping data notifications: {e}")
-            try:
-                await self.client.stop_notify(UUID_COMMAND)
-            except Exception as e:
-                logger.warning(f"Error stopping command indications: {e}")
-
-        logger.info("Streaming stopped.")
+        if self._history_active:
+            self._history_aborted = True
+            self._history_complete.set()
+        self._data_callback = None
+        task, self._keep_alive_task = self._keep_alive_task, None
+        try:
+            if task is not None:
+                task.cancel()
+                async with asyncio.timeout(self._cleanup_timeout):
+                    await asyncio.gather(task, return_exceptions=True)
+        finally:
+            await self._unsubscribe()
 
     # History download state machine (see docs/research/command-write-inventory.md
     # section 9 and docs/handoffs/C6.md):
@@ -297,12 +339,12 @@ class Flow2Client:
 
         Reassembled history data is delivered via the data callback
         registered with :meth:`start_stream`. DATA has no proven live/history
-        discriminator or end marker: late tails and live-shaped packets are
-        ambiguous. Use one fetch per fresh BLE connection.
+        discriminator or end marker. Use one fetch per fresh BLE connection.
 
         Raises:
-            NotConnectedError: If client is not connected
+            NotConnectedError: If client is not connected or subscribed
             RuntimeError: If a fetch is active or already attempted this session
+            Flow2ConnectionError: If streaming stops during a fetch
         """
         if not self.client or not self.client.is_connected:
             raise NotConnectedError("Client not connected.")
@@ -310,9 +352,13 @@ class Flow2Client:
         if self._history_active:
             raise RuntimeError("History download already in progress")
 
+        if not self._subscribed:
+            raise NotConnectedError("History notifications are not subscribed.")
+
         if self._history_attempted:
             raise RuntimeError("Reconnect before another history download")
         self._history_attempted = True
+        self._history_aborted = False
         self._history_active = True
         try:
             await self._fetch_history()
@@ -385,6 +431,9 @@ class Flow2Client:
                 "History download finished; last COMMAND status indication: %d",
                 self._last_status_indication,
             )
+
+        if self._history_aborted:
+            raise Flow2ConnectionError("History download aborted by stream shutdown")
 
         # Deliver reassembled history data via callback
         history_data = bytes(self._history_buffer)

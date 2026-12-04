@@ -1,5 +1,6 @@
 """Tests for Flow2Client."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -88,3 +89,115 @@ async def test_disconnect_when_not_connected(client: Flow2Client) -> None:
     """Test disconnect handles case when not connected."""
     # Should not raise any exception
     await client.disconnect()
+
+@pytest.mark.asyncio
+async def test_failed_auth_cleanup_preserves_original_error(
+    client: Flow2Client,
+) -> None:
+    with patch("flow_bt.client.BleakClient") as mock_bleak:
+        transport = AsyncMock()
+        mock_bleak.return_value = transport
+        transport.is_connected = True
+        transport.write_gatt_char.side_effect = RuntimeError("AUTH failed")
+        transport.disconnect.side_effect = RuntimeError("cleanup failed")
+        with pytest.raises(AuthWriteError, match="AUTH failed"):
+            await client.connect()
+
+    assert client.client is transport
+    assert not client._subscribed
+
+
+@pytest.mark.asyncio
+async def test_start_stream_twice_uses_one_keep_alive(client: Flow2Client) -> None:
+    with patch("flow_bt.client.BleakClient") as mock_bleak:
+        transport = AsyncMock()
+        mock_bleak.return_value = transport
+        transport.is_connected = True
+        await client.connect()
+        try:
+            await client.start_stream(lambda m, p: None)
+            task = client._keep_alive_task
+            await client.start_stream(lambda m, p: None)
+            assert task is not None
+            assert client._keep_alive_task is task
+            await client.stop_stream()
+            assert not client._subscribed
+            assert client._keep_alive_task is None
+            await client.start_stream(lambda m, p: None)
+            assert transport.start_notify.await_count == 4
+        finally:
+            await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_connect_cleans_up(client: Flow2Client) -> None:
+    with patch("flow_bt.client.BleakClient") as mock_bleak:
+        transport = AsyncMock()
+        mock_bleak.return_value = transport
+        transport.is_connected = True
+        transport.start_notify.side_effect = asyncio.CancelledError
+
+        async def disconnect() -> None:
+            transport.is_connected = False
+
+        transport.disconnect.side_effect = disconnect
+        with pytest.raises(asyncio.CancelledError):
+            await client.connect()
+        transport.disconnect.assert_awaited_once()
+        assert client.client is None
+        assert not client._subscribed
+
+
+@pytest.mark.asyncio
+async def test_concurrent_starts_and_reconnect(client: Flow2Client) -> None:
+    with patch("flow_bt.client.BleakClient") as mock_bleak:
+        transport = AsyncMock()
+        mock_bleak.return_value = transport
+        transport.is_connected = True
+        await client.connect()
+        try:
+            await asyncio.gather(
+                client.start_stream(lambda m, p: None),
+                client.start_stream(lambda m, p: None),
+            )
+            assert client._keep_alive_task is not None
+            await client.stop_stream()
+            await client.connect()
+            assert client._subscribed
+            assert transport.start_notify.await_count == 4
+        finally:
+            await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_failed_unsubscribe_is_not_duplicated(client: Flow2Client) -> None:
+    with patch("flow_bt.client.BleakClient") as mock_bleak:
+        transport = AsyncMock()
+        mock_bleak.return_value = transport
+        transport.is_connected = True
+        await client.connect()
+        await client.start_stream(lambda m, p: None)
+        transport.stop_notify.side_effect = RuntimeError("unsubscribe failed")
+        await client.stop_stream()
+        assert client._subscribed
+        await client.start_stream(lambda m, p: None)
+        assert transport.start_notify.await_count == 2
+        transport.stop_notify.side_effect = None
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_failed_start_rolls_back_subscriptions(client: Flow2Client) -> None:
+    with patch("flow_bt.client.BleakClient") as mock_bleak:
+        transport = AsyncMock()
+        mock_bleak.return_value = transport
+        transport.is_connected = True
+        await client.connect()
+        transport.write_gatt_char.side_effect = RuntimeError("activation failed")
+        with pytest.raises(RuntimeError, match="activation failed"):
+            await client.start_stream(lambda m, p: None)
+        assert client._data_callback is None
+        assert not client._subscribed
+        assert not client.is_streaming
+        assert transport.stop_notify.await_count == 2
+        await client.disconnect()

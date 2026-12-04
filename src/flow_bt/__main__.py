@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 async def _safe_disconnect(client: Flow2Client) -> None:
     """Best-effort disconnect used on error paths; never raises."""
     try:
-        await client.disconnect()
+        async with asyncio.timeout(30.0):
+            await client.disconnect()
     except Exception as e:  # cleanup must never mask the original failure
         logger.warning("Error during disconnect: %s", e)
 
@@ -68,14 +69,12 @@ async def read_live(address: str, duration: int) -> None:
         await asyncio.sleep(duration)
     except KeyboardInterrupt:
         print("\nInterrupted.")
-        await _safe_disconnect(client)
         sys.exit(130)
     except (Flow2ConnectionError, NotConnectedError, BleakError) as e:
         print(f"Error: {e}", file=sys.stderr)
-        await _safe_disconnect(client)
         sys.exit(1)
-    else:
-        await client.disconnect()
+    finally:
+        await _safe_disconnect(client)
 
 
 async def read_history(address: str, out: str) -> None:
@@ -120,14 +119,12 @@ async def read_history(address: str, out: str) -> None:
         await client.fetch_history()
     except KeyboardInterrupt:
         print("\nInterrupted.")
-        await _safe_disconnect(client)
         sys.exit(130)
     except (Flow2ConnectionError, NotConnectedError, BleakError) as e:
         print(f"Error: {e}", file=sys.stderr)
-        await _safe_disconnect(client)
         sys.exit(1)
-    else:
-        await client.disconnect()
+    finally:
+        await _safe_disconnect(client)
 
     if not history_data:
         print("No history data received from device.")
