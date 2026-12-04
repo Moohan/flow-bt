@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Callable
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,7 @@ class ReplayBleakClient:
             while self._connected:
                 try:
                     payload = await asyncio.wait_for(self._queue.get(), timeout=0.5)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
                 for callback in self._callbacks:
                     callback(characteristic, bytearray(payload))
