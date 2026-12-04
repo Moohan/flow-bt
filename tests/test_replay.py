@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from flow_bt.client import Flow2Client
+from flow_bt.history import HistoryTermination
 from flow_bt.constants import (
     build_auth_payload,
     CMD_FETCH_HISTORY,
@@ -422,7 +423,9 @@ async def test_fetch_history_reassembles_r10_history_stream() -> None:
     with patch("flow_bt.client.BleakClient", return_value=replay):
         await client.connect()
         await client.start_stream(on_data)
-        await asyncio.gather(client.fetch_history(), inject_stream())
+        result, _ = await asyncio.gather(client.fetch_history(), inject_stream())
+        assert result.data == expected
+        assert result.termination is HistoryTermination.SILENCE
 
     # Let the notify loop drain any injected tail into the buffer (it can
     # arrive after fetch_history's silence-based completion).
@@ -579,7 +582,9 @@ async def test_fetch_history_deadline_when_device_silent() -> None:
         await client.connect()
         await client.start_stream(lambda m, p: None)
         start = time.monotonic()
-        await client.fetch_history()
+        result = await client.fetch_history()
+        assert result.termination is HistoryTermination.DEADLINE
+        assert result.data == b""
         elapsed = time.monotonic() - start
 
     await client.stop_stream()
@@ -602,7 +607,8 @@ async def test_fetch_history_aborts_on_disconnect() -> None:
     with patch("flow_bt.client.BleakClient", return_value=replay):
         await client.connect()
         start = time.monotonic()
-        await asyncio.gather(client.fetch_history(), disconnect_later())
+        result, _ = await asyncio.gather(client.fetch_history(), disconnect_later())
+        assert result.termination is HistoryTermination.DISCONNECTED
         elapsed = time.monotonic() - start
 
     await client.stop_stream()
@@ -818,5 +824,42 @@ async def test_history_retry_requires_fresh_connection() -> None:
             await client.fetch_history()
             with pytest.raises(RuntimeError, match="Reconnect"):
                 await client.fetch_history()
+        finally:
+            await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_history_deadline_includes_command_write() -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_download_timeout = 0.05
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        try:
+            async def blocked_write(*args: object, **kwargs: object) -> None:
+                await asyncio.Event().wait()
+
+            with patch.object(replay, "write_gatt_char", blocked_write):
+                result = await asyncio.wait_for(client.fetch_history(), timeout=1)
+            assert result.termination is HistoryTermination.DEADLINE
+            assert result.data == b""
+            assert not client._history_active
+        finally:
+            await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_history_retries_are_spaced() -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_page_stall = 0.75
+    client._history_timeout = 1.6
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        try:
+            result = await client.fetch_history()
+            assert result.termination is HistoryTermination.SILENCE
+            requests = [w for w in replay.writes if w[1] == CMD_FETCH_HISTORY]
+            assert len(requests) == 2
         finally:
             await client.disconnect()

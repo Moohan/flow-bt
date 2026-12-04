@@ -38,7 +38,8 @@ async def main() -> None:
     await client.connect()          # connect + subscribe + time-payload AUTH
     await client.start_stream(on_data)
     await asyncio.sleep(10)         # stream live readings
-    await client.fetch_history()    # trigger history dump (01 05 00)
+    result = await client.fetch_history()  # raw bytes and termination reason
+    print(result.termination, len(result.data))
     await client.disconnect()
 
 asyncio.run(main())
@@ -54,6 +55,10 @@ has no verified live/history discriminator or completion marker. A delayed
 tail can arrive after the attempt ends; live-shaped DATA during a fetch is
 preserved rather than guessed at. Disconnect and reconnect before another
 fetch to avoid accepting queued bytes from the previous request.
+The returned `HistoryDownload` contains immutable raw bytes, a termination
+reason (`silence`, `deadline` or `disconnected`) and the last status hint.
+Legacy history callbacks remain available, but use the return value for
+exports rather than reconstructing it from callbacks.
 
 ### CLI
 
