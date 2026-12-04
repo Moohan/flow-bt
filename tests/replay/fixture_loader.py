@@ -11,7 +11,7 @@ Each fixture file contains:
 
 No real MAC addresses or AUTH_KEY values are stored in fixtures.  They are
 research captures from real hardware and may contain zero notifications
-(see ``docs/research/history-download.md`` and ``docs/research/live-stream.md``).
+(see ``docs/research/dead-ends.md``).
 """
 
 from __future__ import annotations

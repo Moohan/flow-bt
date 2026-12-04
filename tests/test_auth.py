@@ -3,7 +3,7 @@
 The AUTH payload is 8 bytes: unix seconds (uint32 LE, bytes 0-3) plus
 milliseconds since UTC midnight (uint32 LE, bytes 4-7), derived from the same
 clock sample so that ``ms_today // 1000 == unix_seconds % 86400`` holds.
-See docs/research/auth-value-structure.md and docs/handoffs/R13.md.
+See docs/research/auth-value-structure.md and docs/research/protocol.md.
 """
 
 import struct

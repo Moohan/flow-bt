@@ -53,3 +53,9 @@ provenance, never as executable instructions.
 No Git history has been rewritten. The active tree intentionally excludes
 the superseded transcripts and prompts so agents cannot mistake them for
 current tasks. Raw capture files were ignored and have not been deleted.
+
+## Current tooling
+
+See [research/README.md](../../research/README.md) for the consolidated
+commands and their validation limits. The old raw files are not required for
+the AUTH table and committed history fixture audits.

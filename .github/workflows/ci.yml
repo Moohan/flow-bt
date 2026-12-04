@@ -47,10 +47,10 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Run ruff
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ research/
 
       - name: Run mypy
-        run: mypy src/ tests/ --ignore-missing-imports
+        run: mypy src/ tests/ research/ --ignore-missing-imports
 
       - name: Run tests
         run: python -m pytest -q --cov=flow_bt --cov-branch --cov-report=term-missing --cov-report=xml
