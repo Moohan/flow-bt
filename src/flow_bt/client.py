@@ -67,6 +67,8 @@ class Flow2Client:
         self._subscribed: bool = False
 
         # History download state
+        self._history_active = False
+        self._history_attempted = False
         self._history_buffer = bytearray()
         self._history_complete = asyncio.Event()
         self._last_history_time: float | None = None
@@ -91,6 +93,7 @@ class Flow2Client:
         try:
             self.client = BleakClient(self.address, timeout=20.0)
             await self.client.connect()
+            self._history_attempted = False
             logger.info("Connected.")
 
             # Subscribe before writing: the COMMAND characteristic (indicate)
@@ -293,14 +296,32 @@ class Flow2Client:
           overall deadline.
 
         Reassembled history data is delivered via the data callback
-        registered with :meth:`start_stream`.
+        registered with :meth:`start_stream`. DATA has no proven live/history
+        discriminator or end marker: late tails and live-shaped packets are
+        ambiguous. Use one fetch per fresh BLE connection.
 
         Raises:
             NotConnectedError: If client is not connected
+            RuntimeError: If a fetch is active or already attempted this session
         """
         if not self.client or not self.client.is_connected:
             raise NotConnectedError("Client not connected.")
 
+        if self._history_active:
+            raise RuntimeError("History download already in progress")
+
+        if self._history_attempted:
+            raise RuntimeError("Reconnect before another history download")
+        self._history_attempted = True
+        self._history_active = True
+        try:
+            await self._fetch_history()
+        finally:
+            self._history_active = False
+
+    async def _fetch_history(self) -> None:
+        """Run a single history download with exclusive reassembly state."""
+        assert self.client is not None
         # Reset history download state
         self._history_buffer.clear()
         self._history_complete.clear()
@@ -375,10 +396,9 @@ class Flow2Client:
 
         Live packets (20-byte float32 or 7-byte uint16 format observed on
         real hardware) are decoded for PM2.5 and delivered immediately.
-        History packets (>20 bytes) are buffered for chunk reassembly
-        across multiple notifications.  Undersized non-live packets are
-        delivered raw so the caller can inspect them — nothing is silently
-        dropped.
+        During an active history request every non-empty DATA notification
+        is buffered in delivery order, irrespective of size or content.
+        Outside a request, legacy live decoding and raw callbacks are retained.
 
         Args:
             sender: Characteristic handle
@@ -386,7 +406,18 @@ class Flow2Client:
         """
         data_bytes = bytes(data)
 
-        # Try live-packet decode first (20-byte float32 or 7-byte uint16).
+        # During a history request DATA is an opaque byte stream. Packet
+        # boundaries and lengths are transport details, not record framing.
+        # In particular, a 20-byte chunk must not be decoded as legacy live PM.
+        if self._history_active:
+            if data_bytes:
+                self._history_buffer.extend(data_bytes)
+                self._last_history_time = time.monotonic()
+                if self._data_callback:
+                    self._data_callback("history", data_bytes)
+            return
+
+        # Outside a history request, retain the legacy live-packet behaviour.
         pm_value = decode_live_pm_value(data_bytes)
         if pm_value is not None:
             if self._data_callback:

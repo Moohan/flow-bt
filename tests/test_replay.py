@@ -396,11 +396,6 @@ async def test_fetch_history_reassembles_r10_history_stream() -> None:
     assert any(cw.data == CMD_FETCH_HISTORY for cw in fd.command_writes)
 
     expected = b"".join(n.data for n in fd.notifications)
-    # The reassembly buffer only accumulates history-sized chunks (> 20 bytes;
-    # undersized packets are delivered raw via the callback, never buffered --
-    # see the C2 undersized-packet test). The fixture ends with a 13- and a
-    # 15-byte packet, so the buffered total is 43 912 - 28 = 43 884 bytes.
-    buffered = b"".join(n.data for n in fd.notifications if len(n.data) > 20)
     received: list[tuple[str, object]] = []
 
     def on_data(msg_type: str, payload: object) -> None:
@@ -437,15 +432,15 @@ async def test_fetch_history_reassembles_r10_history_stream() -> None:
     # Let the notify loop drain any injected tail into the buffer (it can
     # arrive after fetch_history's silence-based completion).
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and len(client._history_buffer) < len(buffered):
+    while time.monotonic() < deadline and len(client._history_buffer) < len(expected):
         await asyncio.sleep(0.05)
 
     await replay.disconnect()
 
-    assert len(client._history_buffer) == len(buffered)  # 43 884
-    assert bytes(client._history_buffer) == buffered
+    assert len(client._history_buffer) == len(expected)  # 43 912
+    assert bytes(client._history_buffer) == expected
     assert any(
-        p == buffered for _, p in received if isinstance(p, bytes)
+        p == expected for _, p in received if isinstance(p, bytes)
     ), "reassembled buffer not delivered via callback"
     # Per-chunk callback payloads are the MTU-limited notification bytes
     # (<= 240 bytes each); the final reassembled-buffer delivery is much
@@ -711,3 +706,52 @@ async def test_flow2client_7byte_non_live_data_delivered_as_history() -> None:
     assert received[0][1] == pkt
     assert len(client._history_buffer) == 0  # not folded into reassembly buffer
 
+
+
+@pytest.mark.asyncio
+async def test_history_preserves_short_and_live_shaped_data() -> None:
+    """DATA during a history request must not be classified by packet length."""
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_timeout = 0.1
+    chunks = [b"\x01", b"\x01\x02\x00\x01\x00\x00\x00", bytes(20), bytes(13)]
+    received: list[tuple[str, object]] = []
+
+    async def inject() -> None:
+        while not any(w[1] == CMD_FETCH_HISTORY for w in replay.writes):
+            await asyncio.sleep(0.005)
+        for chunk in chunks:
+            # Call DATA directly: the replay backend currently broadcasts to
+            # both characteristic callbacks.
+            client._notification_handler(0, bytearray(chunk))
+
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        await client.start_stream(lambda m, p: received.append((m, p)))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(client.fetch_history(), inject()), timeout=5
+            )
+        finally:
+            await client.disconnect()
+
+    assert bytes(client._history_buffer) == b"".join(chunks)
+    assert received == [("history", chunk) for chunk in chunks] + [
+        ("history", b"".join(chunks))
+    ]
+    assert not client._history_active
+
+
+@pytest.mark.asyncio
+async def test_history_retry_requires_fresh_connection() -> None:
+    replay = ReplayBleakClient("AA:BB:CC:DD:EE:FF")
+    client = Flow2Client("AA:BB:CC:DD:EE:FF")
+    client._history_timeout = 0.01
+    with patch("flow_bt.client.BleakClient", return_value=replay):
+        await client.connect()
+        try:
+            await client.fetch_history()
+            with pytest.raises(RuntimeError, match="Reconnect"):
+                await client.fetch_history()
+        finally:
+            await client.disconnect()

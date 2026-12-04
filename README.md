@@ -47,7 +47,13 @@ asyncio.run(main())
 `connect()` performs the proven R13 sequence: subscribe to DATA + COMMAND,
 write a fresh 8-byte time-payload AUTH value (Unix seconds + ms since UTC
 midnight), then the `0x02`/`0x03` COMMAND preamble. `fetch_history()` writes
-`01 05 00` and reassembles the chunked DATA stream, re-requesting on stall.
+`01 05 00` and reassembles every DATA notification in delivery order during the
+request, re-requesting on stall. A silence timeout or deadline ends the
+attempt; neither proves that all stored history has been retrieved. DATA
+has no verified live/history discriminator or completion marker. A delayed
+tail can arrive after the attempt ends; live-shaped DATA during a fetch is
+preserved rather than guessed at. Disconnect and reconnect before another
+fetch to avoid accepting queued bytes from the previous request.
 
 ### CLI
 
