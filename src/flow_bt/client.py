@@ -15,7 +15,6 @@ from .constants import (
     CMD_ACTIVATE,
     CMD_FETCH_HISTORY,
     CMD_STATUS_PREAMBLE,
-    LIVE_DATA_PACKET_SIZE,
     UUID_AUTH,
     UUID_BATTERY,
     UUID_COMMAND,
@@ -261,7 +260,11 @@ class Flow2Client:
             return None
 
     async def start_stream(self, callback: DataCallback) -> None:
-        """Start streaming, serialised with connection and shutdown operations."""
+        """Start streaming with a synchronous callback.
+
+        Callback exceptions are logged, not propagated into BLE delivery.
+        The callback must not block; schedule slow or asynchronous work separately.
+        """
         async with self._lifecycle_lock:
             await self._start_stream(callback)
 
@@ -404,6 +407,7 @@ class Flow2Client:
             return await self._fetch_history()
         finally:
             self._history_active = False
+            self._history_buffer.clear()
 
     async def _fetch_history(self) -> HistoryDownload:
         """Collect bytes with an overall deadline, including command writes."""
@@ -461,63 +465,43 @@ class Flow2Client:
             "History attempt ended (%s): %d bytes, last status %s",
             result.termination, len(result.data), result.last_status,
         )
-        if self._data_callback and result.data:
-            self._data_callback("history", result.data)
+        if result.data:
+            self._emit("history", result.data)
         return result
 
+    def _emit(self, msg_type: str, payload: float | bytes) -> None:
+        """Isolate synchronous application callbacks from BLE delivery."""
+        callback = self._data_callback
+        if callback is not None:
+            try:
+                callback(msg_type, payload)
+            except Exception:
+                logger.exception("Application data callback failed (%s)", msg_type)
+
     def _notification_handler(self, sender: object, data: bytearray) -> None:
-        """Handle incoming data packets from the DATA characteristic.
+        """Handle DATA without retaining unsolicited or late packets.
 
-        Live packets (20-byte float32 or 7-byte uint16 format observed on
-        real hardware) are decoded for PM2.5 and delivered immediately.
-        During an active history request every non-empty DATA notification
-        is buffered in delivery order, irrespective of size or content.
-        Outside a request, legacy live decoding and raw callbacks are retained.
-
-        Args:
-            sender: Characteristic handle
-            data: Received data bytes
+        During an active history attempt, all nonempty DATA belongs to the
+        opaque received byte stream. Outside that attempt, live-shaped
+        packets are decoded; other bytes are delivered to the callback only.
         """
-        data_bytes = bytes(data)
+        if not data:
+            return
+        payload = bytes(data)
 
-        # During a history request DATA is an opaque byte stream. Packet
-        # boundaries and lengths are transport details, not record framing.
-        # In particular, a 20-byte chunk must not be decoded as legacy live PM.
         if self._history_active:
-            if data_bytes:
-                self._history_buffer.extend(data_bytes)
-                self._last_history_time = time.monotonic()
-                if self._data_callback:
-                    self._data_callback("history", data_bytes)
-            return
-
-        # Outside a history request, retain the legacy live-packet behaviour.
-        pm_value = decode_live_pm_value(data_bytes)
-        if pm_value is not None:
-            if self._data_callback:
-                self._data_callback("live", pm_value)
-            return
-
-        if len(data) > LIVE_DATA_PACKET_SIZE:
-            # History Data — buffer for chunk reassembly across notifications
-            self._history_buffer.extend(data)
+            if self._history_aborted:
+                return
+            self._history_buffer.extend(payload)
             self._last_history_time = time.monotonic()
-            # Also deliver immediately for real-time processing
-            if self._data_callback:
-                self._data_callback("history", data_bytes)
-        elif len(data) > 0:
-            # Undersized DATA packet (non-live short frames, history
-            # framing bytes seen on real captures).  Never silently drop
-            # non-empty DATA: deliver raw bytes so the caller can inspect them.
-            logger.info(
-                "Undersized DATA packet (%d bytes): %s",
-                len(data),
-                data_bytes.hex(),
-            )
-            if self._data_callback:
-                self._data_callback("history", data_bytes)
+            self._emit("history", payload)
+            return
+
+        pm_value = decode_live_pm_value(payload)
+        if pm_value is not None:
+            self._emit("live", pm_value)
         else:
-            logger.debug("Empty DATA packet received")
+            self._emit("history", payload)
 
     def _command_handler(self, sender: object, data: bytearray) -> None:
         """Handle COMMAND characteristic indications.
@@ -538,8 +522,7 @@ class Flow2Client:
         data_bytes = bytes(data)
         pm_value = decode_live_pm_value(data_bytes)
         if pm_value is not None:
-            if self._data_callback:
-                self._data_callback("live", pm_value)
+            self._emit("live", pm_value)
             return
         # Track ``05 <LE-uint32>`` status indications (progress hint; see
         # fetch_history docstring -- semantics undetermined, logged only).
