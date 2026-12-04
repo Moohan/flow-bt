@@ -54,13 +54,48 @@ jobs:
               if 'subjective_assessment' not in detectors:
                   print(f"| {name} | {dimension['score']:.1f} |")
           print()
-          print('Informational only; subjective assessments are excluded above.')
+          print('Subjective assessments are excluded above; PRs compare objective scores.')
           print('Full details: downloadable JSON artifact.')
           PY
+      - name: Check out PR base
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .ci-base
+          persist-credentials: false
+
+      - name: Compare objective score with PR base
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          cd .ci-base
+          desloppify --lang python scan --path . --profile ci --no-badge
+          desloppify --lang python status --json > ../desloppify-base.json
+          cd ..
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          def score(path):
+              return json.loads(Path(path).read_text())['objective_score']
+
+          old = score('desloppify-base.json')
+          new = score('desloppify-status.json')
+          delta = new - old
+          print('### Objective score versus PR base')
+          print(f'Base: {old:.1f}; PR: {new:.1f}; change: {delta:+.1f} points.')
+          print('Maximum permitted decrease: 1 point.')
+          if delta < -1.0:
+              raise SystemExit('Mechanical code-health regression exceeds tolerance')
+          PY
       - name: Upload code health snapshot
+        if: always() && hashFiles('desloppify-status.json') != ''
         uses: actions/upload-artifact@v7
         with:
           name: desloppify-status
-          path: desloppify-status.json
+          path: |
+            desloppify-status.json
+            desloppify-base.json
           if-no-files-found: error
           retention-days: 30
