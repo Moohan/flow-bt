@@ -5,6 +5,7 @@ Bluetooth Low Energy.
 """
 
 from .client import Flow2Client
+from .history import HistoryDownload, HistoryTermination
 
 __version__ = "0.1.0"
-__all__ = ["Flow2Client"]
+__all__ = ["Flow2Client", "HistoryDownload", "HistoryTermination"]

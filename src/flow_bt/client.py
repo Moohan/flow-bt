@@ -24,6 +24,7 @@ from .exceptions import (
     Flow2ConnectionError,
     NotConnectedError,
 )
+from .history import HistoryDownload, HistoryTermination
 from .protocol import decode_live_pm_value
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,8 @@ class Flow2Client:
                 return
             await self._disconnect()
 
+        if self._history_active:
+            raise Flow2ConnectionError("Wait for the active history attempt to end")
         self._subscriptions.clear()
         self._authenticated = False
         logger.info("Connecting to Flow device...")
@@ -314,7 +317,7 @@ class Flow2Client:
     # The "05 <LE-uint32>" COMMAND indications are progress hints only (their
     # semantics are undetermined) and are never used as a hard end signal.
 
-    async def fetch_history(self) -> None:
+    async def fetch_history(self) -> HistoryDownload:
         """Trigger the device to dump its history data.
 
         Uses the real command grammar recovered from the R10 bugreport capture
@@ -337,9 +340,10 @@ class Flow2Client:
           silence timeout after the last DATA chunk, bounded by the hard
           overall deadline.
 
-        Reassembled history data is delivered via the data callback
-        registered with :meth:`start_stream`. DATA has no proven live/history
-        discriminator or end marker. Use one fetch per fresh BLE connection.
+        Return the received bytes and the reason the attempt ended. Existing
+        per-chunk and final callbacks remain available for compatibility.
+        DATA has no proven live/history discriminator or end marker. Use one
+        fetch per fresh BLE connection. No termination proves completeness.
 
         Raises:
             NotConnectedError: If client is not connected or subscribed
@@ -361,84 +365,69 @@ class Flow2Client:
         self._history_aborted = False
         self._history_active = True
         try:
-            await self._fetch_history()
+            return await self._fetch_history()
         finally:
             self._history_active = False
 
-    async def _fetch_history(self) -> None:
-        """Run a single history download with exclusive reassembly state."""
-        assert self.client is not None
-        # Reset history download state
+    async def _fetch_history(self) -> HistoryDownload:
+        """Collect bytes with an overall deadline, including command writes."""
+        transport = self.client
+        assert transport is not None
         self._history_buffer.clear()
         self._history_complete.clear()
         self._last_status_indication = None
         self._last_history_time = time.monotonic()
-        download_deadline = time.monotonic() + self._history_download_timeout
+        last_request = self._last_history_time
         page_requests = 1
+        termination = HistoryTermination.SILENCE
+        deadline = asyncio.timeout(self._history_download_timeout)
 
-        logger.info("Sending FETCH HISTORY command (01 05 00)...")
-        await self.client.write_gatt_char(
-            UUID_COMMAND, CMD_FETCH_HISTORY, response=True
-        )
-
-        # Wait for download to complete (silence-based termination), bounded
-        # by a hard overall deadline so a silent device cannot block forever.
-        # On a data-flow stall, re-request the next page with CMD_FETCH_HISTORY
-        # (pagination cursors cannot be synthesised by the client).
-        while not self._history_complete.is_set():
-            if not self.client or not self.client.is_connected:
-                logger.info("History download aborted: device disconnected")
-                self._history_complete.set()
-                break
-            if time.monotonic() > download_deadline:
-                logger.info(
-                    "History download deadline reached: "
-                    f"{len(self._history_buffer)} bytes buffered, "
-                    f"no end-of-download marker seen"
+        try:
+            async with deadline:
+                logger.info("Sending FETCH HISTORY command (01 05 00)")
+                await transport.write_gatt_char(
+                    UUID_COMMAND, CMD_FETCH_HISTORY, response=True
                 )
-                self._history_complete.set()
-                break
-            now = time.monotonic()
-            if self._last_history_time is not None:
-                silence = now - self._last_history_time
-                if silence > self._history_timeout:
-                    logger.info(
-                        f"History download complete: "
-                        f"{len(self._history_buffer)} bytes "
-                        f"after {silence:.1f}s silence"
-                    )
-                    self._history_complete.set()
-                    break
-                if (
-                    silence > self._history_page_stall
-                    and page_requests < self._history_page_reattempts
-                ):
-                    logger.info(
-                        f"History data stalled for {silence:.1f}s: "
-                        f"re-requesting next page (attempt {page_requests + 1})"
-                    )
-                    await self.client.write_gatt_char(
-                        UUID_COMMAND, CMD_FETCH_HISTORY, response=True
-                    )
-                    page_requests += 1
-                    # Do not reset _last_history_time here: genuine data flow
-                    # updates it via the notification handler, so the silence
-                    # end signal still fires on a real stall.
-            await asyncio.sleep(0.5)
-
-        if self._last_status_indication is not None:
-            logger.info(
-                "History download finished; last COMMAND status indication: %d",
-                self._last_status_indication,
-            )
+                while not self._history_complete.is_set():
+                    if self.client is not transport or not transport.is_connected:
+                        termination = HistoryTermination.DISCONNECTED
+                        break
+                    now = time.monotonic()
+                    assert self._last_history_time is not None
+                    silence = now - self._last_history_time
+                    if silence >= self._history_timeout:
+                        break
+                    if (
+                        silence >= self._history_page_stall
+                        and now - last_request >= self._history_page_stall
+                        and page_requests < self._history_page_reattempts
+                    ):
+                        logger.info("History stalled: retrying FETCH HISTORY")
+                        await transport.write_gatt_char(
+                            UUID_COMMAND, CMD_FETCH_HISTORY, response=True
+                        )
+                        last_request = time.monotonic()
+                        page_requests += 1
+                    await asyncio.sleep(0.5)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            termination = HistoryTermination.DEADLINE
 
         if self._history_aborted:
             raise Flow2ConnectionError("History download aborted by stream shutdown")
 
-        # Deliver reassembled history data via callback
-        history_data = bytes(self._history_buffer)
-        if self._data_callback and history_data:
-            self._data_callback("history", history_data)
+        result = HistoryDownload(
+            bytes(self._history_buffer), termination, self._last_status_indication
+        )
+        self._history_complete.set()
+        logger.info(
+            "History attempt ended (%s): %d bytes, last status %s",
+            result.termination, len(result.data), result.last_status,
+        )
+        if self._data_callback and result.data:
+            self._data_callback("history", result.data)
+        return result
 
     def _notification_handler(self, sender: int, data: bytearray) -> None:
         """Handle incoming data packets from the DATA characteristic.
