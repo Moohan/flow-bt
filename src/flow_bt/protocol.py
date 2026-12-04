@@ -50,8 +50,8 @@ HISTORY_RECORD_TYPES: frozenset[int] = frozenset(
 #
 # The window is dynamic, computed at call time: a hardcoded upper bound
 # silently expires — the previous ``0x6AF60000`` cap (2026-11-12T18:05:52Z)
-# caused every newer record to be dropped (see docs/handoffs/C7.md and the
-# C8 fix). Records are accepted from a fixed sane floor (September 2020,
+# caused every newer record to be dropped (see docs/research/dead-ends.md).
+# Records are accepted from a fixed sane floor (September 2020,
 # well before any Flow 2 data) up to 48 hours into the future, allowing for
 # modest device-clock skew. Callers may override both bounds with the
 # ``ts_lo``/``ts_hi`` keyword arguments of :func:`parse_history_records`.
