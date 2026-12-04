@@ -29,21 +29,23 @@ import asyncio
 from flow_bt import Flow2Client
 
 async def main() -> None:
-    client = Flow2Client("<device_address>")  # Your device MAC, never hardcode it
-
     def on_data(msg_type: str, payload: float | bytes | None) -> None:
-        if msg_type == "live":
+        if msg_type == "live" and isinstance(payload, float):
             print(f"PM2.5: {payload:.2f} µg/m³")
 
-    await client.connect()          # connect + subscribe + time-payload AUTH
-    await client.start_stream(on_data)
-    await asyncio.sleep(10)         # stream live readings
-    result = await client.fetch_history()  # raw bytes and termination reason
-    print(result.termination, len(result.data))
-    await client.disconnect()
+    async with Flow2Client("<device_address>") as client:
+        await client.start_stream(on_data)
+        await asyncio.sleep(10)
+        result = await client.fetch_history()
+        print(result.termination, len(result.data))
 
 asyncio.run(main())
 ```
+
+A discovered Bleak `BLEDevice` can also be passed directly, avoiding an
+implicit address-based discovery. The context manager connects and cleans up;
+`is_connected` reports an authenticated connection. Public package errors
+inherit from `Flow2Error` and are importable from `flow_bt`.
 
 `connect()` performs the proven R13 sequence: subscribe to DATA + COMMAND,
 write a fresh 8-byte time-payload AUTH value (Unix seconds + ms since UTC
