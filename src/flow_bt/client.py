@@ -5,8 +5,11 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from types import TracebackType
+from typing import Self
 
 from bleak import BleakClient
+from bleak.backends.device import BLEDevice
 
 from .constants import (
     CMD_ACTIVATE,
@@ -40,24 +43,23 @@ class Flow2Client:
     and historical data retrieval from Flow 2 devices.
 
     Example:
-        >>> async def on_data(msg_type: str, payload: float | bytes | None) -> None:
-        ...     if msg_type == "live":
+        >>> def on_data(msg_type: str, payload: float | bytes | None) -> None:
+        ...     if msg_type == "live" and isinstance(payload, float):
         ...         print(f"PM2.5: {payload:.2f}")
         ...
-        >>> client = Flow2Client("<device_address>")
-        >>> await client.connect()
-        >>> await client.start_stream(on_data)
-        >>> await asyncio.sleep(10)
-        >>> await client.disconnect()
+        >>> async with Flow2Client("<device_address>") as client:
+        ...     await client.start_stream(on_data)
+        ...     await asyncio.sleep(10)
     """
 
-    def __init__(self, address: str) -> None:
+    def __init__(self, address: str | BLEDevice) -> None:
         """Initialize the Flow2 client.
 
         Args:
-            address: Bluetooth MAC address of the Flow 2 device
+            address: Device address, platform UUID, or a discovered BLEDevice.
         """
-        self.address = address
+        self.address = address if isinstance(address, str) else address.address
+        self._device = address
         self.client: BleakClient | None = None
         self.is_streaming = False
         self._keep_alive_task: asyncio.Task[None] | None = None
@@ -88,6 +90,30 @@ class Flow2Client:
         self._last_status_indication: int | None = None
 
     @property
+    def is_connected(self) -> bool:
+        """Whether the transport is connected and the session authenticated."""
+        return bool(self.client and self.client.is_connected and self._authenticated)
+
+    async def __aenter__(self) -> Self:
+        """Connect and return this client."""
+        await self.connect()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Disconnect without replacing an exception from the context body."""
+        try:
+            await self.disconnect()
+        except Exception:
+            if exc is None:
+                raise
+            logger.warning("Disconnect after context failure failed", exc_info=True)
+
+    @property
     def _subscribed(self) -> bool:
         return {UUID_DATA, UUID_COMMAND} <= self._subscriptions
 
@@ -95,12 +121,12 @@ class Flow2Client:
         assert self.client is not None
         if UUID_DATA not in self._subscriptions:
             await self.client.start_notify(
-                UUID_DATA, self._notification_handler  # type: ignore[arg-type]
+                UUID_DATA, self._notification_handler
             )
             self._subscriptions.add(UUID_DATA)
         if UUID_COMMAND not in self._subscriptions:
             await self.client.start_notify(
-                UUID_COMMAND, self._command_handler  # type: ignore[arg-type]
+                UUID_COMMAND, self._command_handler
             )
             self._subscriptions.add(UUID_COMMAND)
 
@@ -124,11 +150,14 @@ class Flow2Client:
 
         if self._history_active:
             raise Flow2ConnectionError("Wait for the active history attempt to end")
+        # A remotely disconnected transport can leave a keep-alive task
+        # or callback behind. Stop it before installing a new transport.
+        await self._stop_stream()
         self._subscriptions.clear()
         self._authenticated = False
         logger.info("Connecting to Flow device...")
         try:
-            self.client = BleakClient(self.address, timeout=20.0)
+            self.client = BleakClient(self._device, timeout=20.0)
             await self.client.connect()
             self._history_attempted = False
             logger.info("Connected.")
@@ -216,13 +245,16 @@ class Flow2Client:
         Raises:
             NotConnectedError: If client is not connected
         """
-        if not self.client or not self.client.is_connected:
-            raise NotConnectedError("Client not connected.")
+        if not self.client or not self.is_connected:
+            raise NotConnectedError("Client not connected or authenticated.")
 
         try:
             data = await self.client.read_gatt_char(UUID_BATTERY)
-            level = int(data[0])
-            logger.info(f"Battery Level: {level}%")
+            if len(data) != 1 or data[0] > 100:
+                logger.warning("Invalid battery level payload: %s", data.hex())
+                return None
+            level = data[0]
+            logger.info("Battery level: %d%%", level)
             return level
         except Exception as e:
             logger.error(f"Could not read battery: {e}")
@@ -245,10 +277,14 @@ class Flow2Client:
         Raises:
             NotConnectedError: If client is not connected
         """
-        if not self.client or not self.client.is_connected:
-            raise NotConnectedError("Client not connected.")
+        if not self.client or not self.is_connected:
+            raise NotConnectedError("Client not connected or authenticated.")
 
-        if self.is_streaming:
+        if (
+            self.is_streaming
+            and self._keep_alive_task is not None
+            and not self._keep_alive_task.done()
+        ):
             self._data_callback = callback
             return
 
@@ -350,8 +386,8 @@ class Flow2Client:
             RuntimeError: If a fetch is active or already attempted this session
             Flow2ConnectionError: If streaming stops during a fetch
         """
-        if not self.client or not self.client.is_connected:
-            raise NotConnectedError("Client not connected.")
+        if not self.client or not self.is_connected:
+            raise NotConnectedError("Client not connected or authenticated.")
 
         if self._history_active:
             raise RuntimeError("History download already in progress")
@@ -429,7 +465,7 @@ class Flow2Client:
             self._data_callback("history", result.data)
         return result
 
-    def _notification_handler(self, sender: int, data: bytearray) -> None:
+    def _notification_handler(self, sender: object, data: bytearray) -> None:
         """Handle incoming data packets from the DATA characteristic.
 
         Live packets (20-byte float32 or 7-byte uint16 format observed on
@@ -483,7 +519,7 @@ class Flow2Client:
         else:
             logger.debug("Empty DATA packet received")
 
-    def _command_handler(self, sender: int, data: bytearray) -> None:
+    def _command_handler(self, sender: object, data: bytearray) -> None:
         """Handle COMMAND characteristic indications.
 
         COMMAND indications may carry live readings (7-byte
@@ -519,17 +555,21 @@ class Flow2Client:
             logger.debug(f"COMMAND indication: {data_bytes.hex()}")
 
     async def _keep_alive_loop(self) -> None:
-        """Send activation command periodically to keep stream alive."""
+        """Send activation periodically while the original session is live."""
+        transport = self.client
         try:
-            while self.is_streaming:
-                if self.client and self.client.is_connected:
-                    await self.client.write_gatt_char(
-                        UUID_COMMAND, CMD_ACTIVATE, response=False
-                    )
+            while (
+                self.is_streaming
+                and transport is not None
+                and self.client is transport
+                and transport.is_connected
+            ):
+                await transport.write_gatt_char(
+                    UUID_COMMAND, CMD_ACTIVATE, response=False
+                )
                 await asyncio.sleep(5)
-        except asyncio.CancelledError:
-            # Loop is cancelled when streaming stops; this exception is expected
-            logger.debug("Keep-alive loop was cancelled as expected")
-        except Exception as e:
-            logger.error(f"Keep-alive error: {e}")
-            self.is_streaming = False
+        except Exception:
+            logger.exception("Keep-alive failed")
+        finally:
+            if self._keep_alive_task is asyncio.current_task():
+                self.is_streaming = False

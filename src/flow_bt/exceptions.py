@@ -1,15 +1,19 @@
 """Custom exceptions for Flow BT."""
 
 
-class Flow2ConnectionError(Exception):
+class Flow2Error(Exception):
+    """Base exception for Flow BT library errors."""
+
+
+class Flow2ConnectionError(Flow2Error):
     """Raised when connection to the device fails."""
 
 
-class AuthenticationError(Exception):
+class AuthenticationError(Flow2Error):
     """Raised when authentication with the device fails."""
 
 
-class AuthWriteError(Flow2ConnectionError):
+class AuthWriteError(Flow2ConnectionError, AuthenticationError):
     """Raised when the time-payload AUTH write to the device fails.
 
     Subclasses :class:`Flow2ConnectionError` so existing
@@ -19,5 +23,5 @@ class AuthWriteError(Flow2ConnectionError):
     """
 
 
-class NotConnectedError(Exception):
+class NotConnectedError(Flow2Error):
     """Raised when an operation is attempted while disconnected."""
