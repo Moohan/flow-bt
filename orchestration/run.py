@@ -209,7 +209,10 @@ class Supervisor:
             raise Halt("PM did not record the task outcome on the board")
         same_ref(start, final)
         if self.commit:
-            git(self.root, "--literal-pathspecs", "add", "-A", "--", *sorted(final.changed))
+            git(
+                self.root, "--literal-pathspecs", "add", "-A", "--",
+                *sorted(final.changed),
+            )
             staged = snapshot(self.root)
             if (
                 staged.staged != final.changed
