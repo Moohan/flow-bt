@@ -1,26 +1,42 @@
-# Current research and development priorities
+# Research and development priorities
 
-Status: as of 4 December 2026, based on the pushed evidence only.
-Earlier task IDs and review records are preserved in
-[the historical board](https://github.com/Moohan/flow-bt/blob/935f6b864d91e06cfc05d1db621fa02a9db5783c/docs/TASKS.md).
-Do not restart completed or superseded probes; consult
-[failed experiments](research/dead-ends.md) first.
+Status: 11 December 2026, based on the pushed repository. The prior
+[historical board](https://github.com/Moohan/flow-bt/blob/935f6b864d91e06cfc05d1db621fa02a9db5783c/docs/TASKS.md)
+and [dead-end register](research/dead-ends.md) preserve earlier experiments.
+Task IDs below are current work packages, not a promise that similarly
+numbered local Cline experiments did the same work.
 
-| ID | Task | Status | Acceptance / dependency |
+## Demonstrated baseline
+
+| ID | Outcome |
+|---|---|
+| R1/R2 | GATT and live COMMAND readings demonstrated in historical hardware captures |
+| R3/R13/C7 | Fresh time sync and history initiation demonstrated, 540 bytes captured; completeness unknown |
+| C1–C9, PRs #12–28 | Existing Python client, offline tests, CI and consolidated research; see source and current checks |
+
+## Actionable queue
+
+| ID | Task | Status | Role / dependency and acceptance |
 |---|---|---|---|
-| R1/R2 | GATT / live stream | demonstrated | Real captures; verify additional channels separately |
-| R3/R13/C7 | History initialisation | demonstrated, incomplete protocol | 540 bytes in positive control and reported CLI run; no completeness claim |
-| R4 | Record framing | open | Byte accounting against multiple captures, compare to official export; retain rejected/ambiguous spans |
-| R14 | Map type codes to channels and units | open, hardware needed | At least two independent anchors, not magnitude alone; compare timestamped live COMMAND and app export |
-| R15 | Pagination and completion | open, hardware needed | Establish cursor origin and end marker; do not guess commands |
-| R16 | AUTH validation and timezone | open, hardware needed | Compare when UTC differs from local time; ablations unrun, control pending history and possible side effects |
-| R17 | Ordered characteristic-tagged replay fixtures | open | Extend existing DATA-only fixture format if needed; preserve raw ordered capture, then test multi-channel events and cross-event ordering |
-| R5 | Reconnect/adapter differences/retention | open, hardware needed | Record actual disconnect/reconnect, CCCD and adapter behaviour; no mandatory pairing without evidence |
-| C1–C9, PRs #12–26 | Python implementation and offline tests | consolidated | Current source and CI; 130 tests, 90% combined coverage at #26, not a hardware guarantee |
+| Q1 | Reconcile later local evidence | open | researcher, offline: inventory local commits and ignored logs; compare any later R14–R17/C14 or APK/Ghidra work against canonical sources; promote only sanitized verifiable findings. If unavailable, report and move on. |
+| Q2 | Ordered characteristic-tagged replay | open | coder, offline: extend replay format compatibly; preserve order across COMMAND/DATA, writes, notification identity and partial/short events; tests for mixed channels and legacy fixtures. |
+| Q3 | Byte-accounting framing analysis | open | researcher then coder, offline: independent candidate layouts across multiple fixtures; explicit gaps, overlaps, ambiguity and raw offsets. Do not silently filter outliers or assume 13-byte framing. |
+| Q4 | Cursor/progress investigation | open | researcher, offline first: examine R10 ordered command parameters and locally available app analysis; test possible relationships across captures, not one fitted example; an ACK alone is insufficient. No guessed device writes. |
+| Q5 | Current hardware baseline | open | researcher, known-sequence permission required: validate consolidated probe with actual device, compare raw counts and channel labels to R13/C7. Preserve logs; no new command experiments. |
+| Q6 | Verified record framing and channel/unit mapping | open | researcher, Q3 + independent anchors: compare official export/app values and live timestamps if available; unconfirmed types remain unmapped. Phone-dependent work may be deferred. |
+| Q7 | Pagination and completion validation | open | researcher, Q4 + controlled hardware approval: establish cursor source, reproducible page advancement, duplicates/gaps, completion and retention. Require proof of actual new data, not acceptance of a command. |
+| Q8 | Transport/reconnect and stable API | open | coder, offline first: edge cases, immutable raw download, cancellation and partial history semantics; avoid claiming full export. Real adapter follow-up separately. |
+| Q9 | Timezone/freshness/adapter differences | open | researcher: compare when local time differs from UTC; ablations unrun and need explicit permission; no mandatory pairing or freshness limit claims. |
+| Q10 | Home Assistant integration readiness | open | coder: only after reliable core and supported public API; define dependency boundary and fixtures, no premature integration or release. |
 
-Prioritise framing before assigning units. Then reproduce the positive
-control on current software, compare an official export, preserve raw
-characteristic-labelled events and test hypotheses across independent
-captures. No hardware results may be fabricated. Keep negative outcomes
-in the dead-end register, and update the canonical protocol references
-rather than create redundant reports.
+Q1 may be completed only for evidence actually accessible. Q2–Q4 and Q8
+can proceed independently of the phone/device. Q5–Q7 and Q9 need
+appropriate permissions and/or real hardware. Never mark the entire
+protocol solved on completion of an offline subtask. Split tasks into
+smaller reviewed increments if needed; keep stable IDs and record evidence
+references and remaining blockers in this board.
+
+Historical leads to check, not facts to implement: later local work may
+have proposed record-channel mappings, successful cursor acknowledgements
+and a CRC32 relationship. Reconcile original local evidence before using
+them; do not treat an acknowledgement or a fitted checksum as proof.
