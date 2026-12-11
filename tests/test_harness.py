@@ -5,19 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from unittest.mock import patch
+
 import pytest
 
-from orchestration.run import (
-    Halt,
-    Supervisor,
-    check_scope,
-    command,
-    git,
-    read_result,
-    snapshot,
-    validate_plan,
-)
-from unittest.mock import patch
+from orchestration.run import Supervisor
+from orchestration.session import command, read_result, validate_plan
+from orchestration.workspace import Halt, check_scope, git, snapshot
 
 
 def test_command_routes_roles_without_credentials() -> None:

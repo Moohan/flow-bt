@@ -3,182 +3,40 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import re
 import shutil
-import signal
-import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from orchestration.session import (
+    HARDWARE,
+    command,
+    invoke,
+    read_result,
+    validate_plan,
+)
+from orchestration.workspace import (
+    Halt,
+    check_scope,
+    content_fingerprint,
+    git,
+    paths,
+    same_ref,
+    snapshot,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
-ROLES = ("pm", "researcher", "coder", "reviewer")
-HARDWARE = ("none", "read-only", "known-sequence")
 BOARD = "docs/TASKS.md"
 CHECKS = (
     ("ruff", "check", "src", "tests", "research", "orchestration"),
     ("mypy", "src", "tests", "research", "orchestration", "--ignore-missing-imports"),
     ("pytest", "-q"),
 )
-TASK_ID = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,31}")
-
-
-class Halt(RuntimeError):
-    """Stop safely and leave the workspace and local logs intact."""
-
-
-def git(root: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", *args], cwd=root)
-
-
-def paths(raw: bytes) -> set[str]:
-    return {os.fsdecode(item) for item in raw.split(b"\0") if item}
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    head: bytes
-    branch: bytes
-    staged: frozenset[str]
-    changed: frozenset[str]
-    fingerprint: str
-
-
-def content_fingerprint(root: Path, names: set[str] | frozenset[str]) -> str:
-    """Hash paths and working-tree bytes, independent of index staging."""
-    digest = hashlib.sha256()
-    for name in sorted(names):
-        path = root / name
-        digest.update(os.fsencode(name) + b"\0")
-        if path.is_symlink():
-            raise Halt(f"Unexpected symlink in change set: {name}")
-        if not path.exists():
-            digest.update(b"deleted\0")
-            continue
-        if not path.is_file():
-            raise Halt(f"Unexpected filesystem entry: {name}")
-        mode = stat.S_IMODE(path.stat().st_mode)
-        digest.update(f"file:{mode:o}:".encode())
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.hexdigest()
-
-
-def snapshot(root: Path) -> Snapshot:
-    tracked = paths(git(root, "diff", "--name-only", "--no-renames", "-z", "HEAD"))
-    staged = paths(git(root, "diff", "--cached", "--name-only", "--no-renames", "-z"))
-    untracked = paths(git(root, "ls-files", "--others", "--exclude-standard", "-z"))
-    changed = frozenset(tracked | staged | untracked)
-    return Snapshot(
-        git(root, "rev-parse", "HEAD").strip(),
-        git(root, "branch", "--show-current").strip(),
-        frozenset(staged), changed, content_fingerprint(root, changed),
-    )
-
-
-def same_ref(before: Snapshot, after: Snapshot) -> None:
-    if before.head != after.head or before.branch != after.branch or after.staged:
-        raise Halt("A session changed HEAD, branch or index; inspect manually")
-
-
-def check_scope(role: str, changed: set[str] | frozenset[str],
-                existing_fixtures: set[str]) -> None:
-    prefixes = {
-        "researcher": ("research/", "docs/research/", "tests/fixtures/"),
-        "coder": ("src/", "tests/", "research/", "docs/research/"),
-    }
-    for name in changed:
-        if name in existing_fixtures:
-            raise Halt(f"Existing recorded fixture changed: {name}")
-        if name.startswith(prefixes[role]):
-            continue
-        if role == "coder" and name in {"README.md", "pyproject.toml"}:
-            continue
-        raise Halt(f"Out-of-scope change by {role}: {name}")
-
-
-def command(executable: str, role: str, timeout: int) -> list[str]:
-    if role not in ROLES:
-        raise ValueError("Unknown role")
-    return [
-        executable, "--act", "--auto-approve", "true",
-        "--provider", "openai-compatible", "--model", f"agent-{role}",
-        "--timeout", str(timeout), "--json",
-    ]
-
-
-def read_result(path: Path, statuses: tuple[str, ...]) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise Halt("Missing or invalid structured result") from exc
-    if not isinstance(value, dict) or value.get("status") not in statuses:
-        raise Halt("Unexpected structured result status")
-    if not isinstance(value.get("summary"), str) or not value["summary"].strip():
-        raise Halt("Result must contain a non-empty summary")
-    return value
-
-
-def validate_plan(plan: dict[str, Any], hardware: str,
-                  attempted: set[str]) -> None:
-    if plan["status"] == "idle":
-        return
-    task = plan.get("task_id")
-    if not isinstance(task, str) or not TASK_ID.fullmatch(task) or task in attempted:
-        raise Halt("Invalid or already attempted task ID")
-    if plan.get("role") not in ("researcher", "coder"):
-        raise Halt("PM must assign researcher or coder")
-    mode = plan.get("hardware")
-    if mode not in HARDWARE or HARDWARE.index(mode) > HARDWARE.index(hardware):
-        raise Halt("PM requested hardware beyond the granted permission")
-    if plan["role"] == "coder" and mode != "none":
-        raise Halt("Coder cannot use hardware")
-    criteria = plan.get("acceptance")
-    if not isinstance(criteria, list) or not criteria or not all(
-        isinstance(item, str) and item.strip() for item in criteria
-    ):
-        raise Halt("PM must give concrete acceptance criteria")
-
-
-def terminate_tree(process: subprocess.Popen[bytes]) -> None:
-    """Stop this invocation, not all Cline processes on the machine."""
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
-    else:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    process.wait(timeout=15)
-
-
-def invoke(args: list[str], root: Path, prompt: str, log: Path,
-           timeout: int) -> int:
-    # Stdin avoids quoting arbitrary prompts through Windows command shims.
-    with log.open("xb") as output:
-        process = subprocess.Popen(
-            args, cwd=root, stdin=subprocess.PIPE, stdout=output,
-            stderr=subprocess.STDOUT, start_new_session=os.name != "nt",
-        )
-        try:
-            process.communicate(prompt.encode("utf-8"), timeout=timeout + 30)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-            terminate_tree(process)
-            raise Halt(
-                "Cline interrupted or timed out; inspect before rerunning"
-            ) from exc
-        if process.returncode is None:
-            raise Halt("Cline did not report an exit code")
-        return process.returncode
 
 
 class Supervisor:
@@ -351,7 +209,7 @@ class Supervisor:
             raise Halt("PM did not record the task outcome on the board")
         same_ref(start, final)
         if self.commit:
-            git(self.root, "add", "-A", "--", *sorted(final.changed))
+            git(self.root, "--literal-pathspecs", "add", "-A", "--", *sorted(final.changed))
             staged = snapshot(self.root)
             if (
                 staged.staged != final.changed
