@@ -123,7 +123,9 @@ def events(
         event = decode_att(timestamp, packet, complete)
         if event is not None and event.connection == connection:
             if boundary:
-                raise ValueError("Connection handle reused; narrow the capture interval")
+                raise ValueError(
+                    "Connection handle reused; narrow the capture interval"
+                )
             result.append(event)
     return result
 
