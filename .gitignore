@@ -76,3 +76,5 @@ Thumbs.db
 .pytest_cache/
 
 research/captures/
+# Local Cline supervisor state and potentially sensitive transcripts
+.harness/

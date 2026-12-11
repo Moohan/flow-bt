@@ -1,53 +1,54 @@
-# Team workflow
+# Workflow: one explicitly assigned role at a time
 
-## Roles (one Cline chat each, started with its role file)
-- Researcher (10-researcher.md) — hardware experiments, protocol discovery, fixtures
-- Coder (20-coder.md) — implements package code + tests from fixtures
-- Reviewer (30-reviewer.md) — read-only review gate before any task is "done"
-- PM (40-pm.md) — owns docs/TASKS.md, sequences work, writes handoff missions
+These shared rules are loaded for every Cline session. Role briefs live in
+`orchestration/roles/`, outside .clinerules so conflicting roles are not
+automatically injected together. Read only the role assigned in the prompt.
 
-## Task board: docs/TASKS.md
-Table columns: ID   Task | Role | Status | Notes. Statuses: todo / in-progress / blocked / in-review / done.
-PM updates it at the start and end of every session. Everyone else only moves
-their own tasks, and only todo->in-progress->in-review.
+## Execution
 
-## Handoffs
-Update canonical docs/research/ references, evidence index and dead-end register.
-Each task requires an evidence-linked review record (in its PR or a short
-handoff when working locally). Record the decision on the task board; do not
-duplicate canonical findings or leave obsolete plans as active instructions.
+- Normal path: orchestration/run.py launches independent Cline sessions
+  with the agent-pm, agent-researcher, agent-coder and agent-reviewer aliases.
+  No nested delegation, team spawning, background/Zen tasks or recursive
+  supervisor invocations. LiteLLM owns model routing and fallback.
+- Manual Cline sessions use the same role briefs and review gates. Native
+  teams are optional only if the installed version and routing are verified;
+  do not assume team tools are available in one-shot/YOLO mode.
+- One bounded task at a time. Read current Git status, branch, recent
+  commits and evidence. Never reset, clean, stash, rebase, pull, switch
+  branches, push, merge or release on behalf of the user. Preserve
+  pre-existing changes. Automated runs require a clean dedicated branch.
+  The supervisor alone may create an explicitly enabled local commit.
 
-## Research artifacts
-Raw BLE captures go to ignored research/captures/. Sanitised reviewed fixtures
-belong in tests/fixtures/*.hex. The current hex format is DATA-only for
-history (legacy live fixtures may hold COMMAND readings); it cannot represent
-interleaved characteristic-labelled events. Preserve the full ordered raw log
-and derive separate replay fixtures. Do not silently merge channels. Research scripts live in research/ (never in src/).
+## Task-specific skills
 
-## Definition of done for a task
-Code: tests pass from fixtures only, `ruff check` + `mypy` clean.
-Research: reproducible script + recorded evidence + written findings.
-Every task additionally requires a reviewer pass (Critical findings must be fixed).
+Project skills are in .cline/skills/. Use the relevant procedure when
+the task matches; if skill discovery is unavailable in the CLI, read its
+SKILL.md directly. Skills supplement the assigned role and hardware
+ceiling, never override them. Do not install external skills or MCP
+servers automatically.
 
-## Dispatch protocol (single-chat reality)
-- James dispatches one Cline chat at a time with a task prompt.
-- Every dispatched prompt names the role to play. The FIRST action in any
-  session is to read .clinerules/00-project.md, 01-workflow.md, and the
-  named role file, then act strictly within that role.
-- If a task needs more than one role, finish the first role completely
-  (handoff written, task in-review) before switching, and do the reviewer
-  pass last, reading 30-reviewer.md at that point.
-- Do not re-explore the directory structure at session start: 00-project.md
-  describes it (src/flow_bt package, tests/ + tests/replay/, research/
-  scripts, research/captures/ gitignored evidence, docs/).
+## Evidence and completion
 
-## Task completion integrity (HARD RULES — overrides any instruction to keep going)
-- Mark a task completed ONLY if ALL three are true:
-  1. The teammate run for it finished with status completed.
-  2. The deliverable files exist on disk (verify with read_files or ls — never assume).
-  3. The reviewer teammate has signed off in the task notes.
-- If a run fails (model error, rate limit, timeout): set the task to `blocked` with
-  the error text, tell the user, and stop. `blocked` is a VALID and expected end state.
-- NEVER fabricate handoffs, findings, fixtures or "representative" documentation.
-  If work did not happen, write "not done — blocked by <reason>" instead.
-- Do not treat board completeness as a goal. Truthfulness > progress.
+- Research records facts, inference, confidence and limitations separately.
+  Keep original bytes and channel/order metadata under ignored captures.
+  Derive sanitized fixtures, preserve existing recorded fixtures; do not
+  rewrite them to suit a hypothesis. Update canonical research docs and
+  dead-end register, not duplicate reports.
+- Coder can implement transport, tests and analysis tooling from existing
+  evidence before protocol research is complete. Never add guessed framing,
+  units or pagination as fact. Write tests for actual claims, failures and
+  cancellation. Hardware-free tests and CI must not access BLE.
+- Reviewer is a fresh role-routed session; inspect actual diff, evidence and
+  test results independently. A worker's self-review is not a substitute.
+  Check source/fixture provenance, scope, security and regressions; fix all
+  correctness or evidence blockers, re-review changed work.
+- A task is done only when the deliverable exists, review has passed, checks
+  have actually passed and the board reflects residual uncertainty. Distinguish
+  partial/offline validation from real-hardware verification. Report concrete
+  blockers, not invented results. Temporary router/CLI failures are not
+  scientific conclusions or evidence of task failure.
+- For an unavailable device or provider, preserve partial work and logs.
+  Continue an independent offline task if safe; do not repeatedly dispatch
+  the same blocked task in a run. If edits remain unreviewed, stop without
+  discarding them. Do not claim that a failed process left no changes until
+  checked.

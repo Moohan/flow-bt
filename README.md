@@ -135,6 +135,11 @@ historical reports and the [research board](docs/TASKS.md) tracks open work.
 
 Recorded notifications live in `tests/fixtures/*.hex` (no MACs or secrets).
 
+## Cline development harness
+
+See [orchestration/README.md](orchestration/README.md) for the local role-routed
+Cline + LiteLLM workflow, independent review and bounded unattended runs.
+
 ## Testing without Bluetooth hardware
 
 All tests run without BLE hardware using a replay backend that feeds recorded
