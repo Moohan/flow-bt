@@ -78,10 +78,10 @@ class Flow2Client:
         self._history_buffer = bytearray()
         self._history_complete = asyncio.Event()
         self._last_history_time: float | None = None
-        self._history_timeout = 10.0  # seconds of silence before download complete
+        self._history_timeout = 10.0  # seconds of silence before ending the attempt
         self._history_download_timeout = 120.0  # hard overall deadline (~68 s captured)
-        self._history_page_stall = 5.0  # silence before re-requesting the next page
-        self._history_page_reattempts = 3  # max CMD_FETCH_HISTORY re-requests
+        self._history_page_stall = 5.0  # silence before a fetch retry
+        self._history_page_reattempts = 3  # maximum total FETCH_HISTORY attempts
         # Last COMMAND ``05 <LE-uint32>`` status indication value, if any.
         # Observed in the R10 capture (min 13, max 717; final value equals the
         # final chunk's byte count), but its exact semantics are undetermined,
@@ -339,45 +339,32 @@ class Flow2Client:
         finally:
             await self._unsubscribe()
 
-    # History download state machine (see docs/research/command-write-inventory.md
-    # section 9 and docs/handoffs/C6.md):
-    #
-    #   1. Send CMD_FETCH_HISTORY ("01 05 00") to start the DATA stream.
-    #   2. Wait for silence: if no DATA notification arrives within
-    #      _history_page_stall seconds and we still have page re-attempts left,
-    #      re-send CMD_FETCH_HISTORY to request the next page (pagination cursors
-    #      are opaque device-issued tokens the client cannot synthesise).
-    #   3. If silence persists past _history_page_reattempts re-requests, or the
-    #      hard overall download deadline is reached, treat the download as
-    #      ended (deadline path).
-    #   4. Otherwise, once silence exceeds _history_timeout after the last DATA
-    #      chunk, the download is complete (silence-end path).
-    #
-    # The "05 <LE-uint32>" COMMAND indications are progress hints only (their
-    # semantics are undetermined) and are never used as a hard end signal.
+    # History attempt (see docs/research/protocol.md): send 01 05 00,
+    # pace retries on a DATA stall, and terminate on silence, deadline,
+    # disconnect or explicit shutdown. None proves history completeness.
+    # The 05 status indication is recorded only; its meaning is unknown.
 
     async def fetch_history(self) -> HistoryDownload:
         """Trigger the device to dump its history data.
 
         Uses the real command grammar recovered from the R10 bugreport capture
-        (docs/research/command-write-inventory.md section 9):
+        (docs/research/protocol.md):
 
         * ``CMD_FETCH_HISTORY`` (``01 05 00``) on the COMMAND characteristic
           starts the history DATA stream; the device then pushes DATA
           notifications in MTU-limited chunks (~240 bytes each).
         * Pagination uses ``CMD_HISTORY_PAGE`` (``06 <4-byte cursor>``), but
-          the cursor is an opaque device-issued token that the PC cannot
-          synthesise (all 91 observed cursors are distinct and non-monotonic).
+          the cursor's origin and derivation are unknown (all 91 observed
+          parameters are distinct and non-monotonic).
           When the data flow stalls past :attr:`_history_page_stall`, the
-          client re-sends ``CMD_FETCH_HISTORY`` to request the next page --
-          mirroring the capture, where the app re-sends ``01 05 00`` every
-          cycle -- up to :attr:`_history_page_reattempts` times.
+          client retries ``CMD_FETCH_HISTORY`` up to
+          :attr:`_history_page_reattempts` total attempts; this is not
+          validated pagination.
         * ``05 <LE-uint32>`` COMMAND indications are progress/status hints
           (captured values 13..717; the final value equals the final chunk's
           byte count). Their exact semantics are undetermined, so they are
-          tracked and logged only -- the download end signal remains the
-          silence timeout after the last DATA chunk, bounded by the hard
-          overall deadline.
+          tracked and logged only. Silence after the last DATA chunk is a
+          termination heuristic, bounded by the hard overall deadline.
 
         Return the received bytes and the reason the attempt ended. Existing
         per-chunk and final callbacks remain available for compatibility.

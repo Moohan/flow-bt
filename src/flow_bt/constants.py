@@ -12,16 +12,16 @@ UUID_DATA: Final[str] = "30390102-4E55-4C10-9DCE-B654F35FDF99"
 UUID_BATTERY: Final[str] = "00002a19-0000-1000-8000-00805f9b34fb"
 
 # Authentication
-# NOTE: the static AUTH_KEY is obsolete (see docs/handoffs/R13.md and
-# docs/research/auth-value-structure.md); the device expects a fresh
-# time-payload AUTH value on each connection via build_auth_payload() below.
+# Static AUTH_KEY is obsolete. A fresh time payload is part of the
+# demonstrated R13 sequence; necessity and freshness limits remain unknown.
+# See docs/research/protocol.md and docs/research/auth-value-structure.md.
 
 
 def build_auth_payload(unix_seconds: int) -> bytes:
     """Build the 8-byte time-payload AUTH value for the Flow 2.
 
     Layout (research R13, verified on real hardware -- see
-    docs/handoffs/R13.md and docs/research/auth-value-structure.md):
+    docs/research/protocol.md and docs/research/auth-value-structure.md):
 
       * Bytes 0-3: ``unix_seconds``, uint32 little-endian.
       * Bytes 4-7: ``ms_since_UTC_midnight``, uint32 little-endian,
@@ -51,17 +51,17 @@ def build_auth_payload(unix_seconds: int) -> bytes:
 CMD_ACTIVATE: Final[bytes] = bytes([0x02])
 # CMD_STATUS_PREAMBLE (0x03) is the second half of the COMMAND preamble in the
 # proven R13 positive-control sequence: AUTH (time payload) -> 0x02 -> 0x03 ->
-# 01 05 00. See docs/handoffs/R13.md (V1) and docs/research/r10_att_timeline.md.
+# 01 05 00. See docs/research/protocol.md (V1) and docs/research/evidence.md.
 CMD_STATUS_PREAMBLE: Final[bytes] = bytes([0x03])
 # History download command grammar, recovered from the R10 bugreport capture
-# (docs/research/command-write-inventory.md section 9; docs/handoffs/R10.md):
+# (docs/research/protocol.md):
 #   * ``01 05 00`` (CMD_FETCH_HISTORY) starts the history DATA stream on the
 #     COMMAND characteristic (bare ``0x06`` is never observed on the wire).
 #   * Pagination uses ``06 <4-byte cursor>`` (CMD_HISTORY_PAGE), but the
-#     cursor is an opaque device-issued token: the 91 observed cursors are all
-#     distinct and non-monotonic, so the PC cannot synthesise them. The client
-#     therefore re-sends CMD_FETCH_HISTORY when the data flow stalls, mirroring
-#     the capture where the app re-sends ``01 05 00`` every cycle.
+#     cursor origin/derivation remains unknown: the 91 observed parameters are all
+#     distinct and non-monotonic. The client
+#     therefore re-sends CMD_FETCH_HISTORY when the data flow stalls; this is not
+#     proven pagination.
 CMD_FETCH_HISTORY: Final[bytes] = bytes([0x01, 0x05, 0x00])
 CMD_HISTORY_PAGE: Final[bytes] = bytes([0x06])
 
