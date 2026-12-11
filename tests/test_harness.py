@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
-
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from orchestration.run import Supervisor
-from orchestration.session import command, read_result, validate_plan
+from orchestration.session import command, read_result, terminate_tree, validate_plan
 from orchestration.workspace import Halt, check_scope, git, snapshot
 
 
@@ -133,3 +133,20 @@ def test_readonly_session_cannot_modify_files(tmp_path: Path) -> None:
     ):
         supervisor.session("reviewer", "Review", ("pass",), read_only=True)
     assert (tmp_path / "unapproved.py").exists()
+
+
+def test_terminate_tree_uses_platform_specific_process_control() -> None:
+    process = MagicMock()
+    process.pid = 1234
+    if sys.platform == "win32":
+        with patch("orchestration.session.subprocess.run") as run:
+            terminate_tree(process)
+        assert run.call_args.args[0] == [
+            "taskkill", "/PID", "1234", "/T", "/F",
+        ]
+    else:
+        with patch("orchestration.session.os.killpg") as killpg:
+            terminate_tree(process)
+        killpg.assert_called_once()
+        assert killpg.call_args.args[0] == 1234
+    process.wait.assert_called_once_with(timeout=15)
