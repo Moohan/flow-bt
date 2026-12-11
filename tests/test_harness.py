@@ -7,7 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from orchestration.run import Halt, check_scope, command, read_result, validate_plan
+from orchestration.run import (
+    Halt,
+    Supervisor,
+    check_scope,
+    command,
+    git,
+    read_result,
+    snapshot,
+    validate_plan,
+)
+from unittest.mock import patch
 
 
 def test_command_routes_roles_without_credentials() -> None:
@@ -55,3 +65,77 @@ def test_scope_preserves_existing_fixtures_and_role_boundaries() -> None:
         check_scope("coder", {"tests/fixtures/old.hex"}, {"tests/fixtures/old.hex"})
     with pytest.raises(Halt, match="Out-of-scope"):
         check_scope("coder", {"orchestration/run.py"}, set())
+
+
+def init_repo(root: Path) -> Path:
+    git(root, "init", "-b", "local-test")
+    git(root, "config", "user.name", "Harness tests")
+    git(root, "config", "user.email", "test@example.invalid")
+    git(root, "config", "commit.gpgsign", "false")
+    (root / ".gitignore").write_text(".harness/\n", encoding="utf-8")
+    (root / "docs").mkdir()
+    (root / "docs/TASKS.md").write_text("Q2: open\n", encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "base")
+    state = root / ".harness" / "test"
+    state.mkdir(parents=True)
+    return state
+
+
+def test_snapshot_stable_after_staging_new_file(tmp_path: Path) -> None:
+    init_repo(tmp_path)
+    (tmp_path / "new.py").write_text("pass\n", encoding="utf-8")
+    before = snapshot(tmp_path)
+    git(tmp_path, "add", "new.py")
+    after = snapshot(tmp_path)
+    assert before.changed == after.changed == {"new.py"}
+    assert before.fingerprint == after.fingerprint
+    assert after.staged == {"new.py"}
+
+
+def test_cycle_commits_reviewed_new_file(tmp_path: Path) -> None:
+    state = init_repo(tmp_path)
+    supervisor = Supervisor(tmp_path, "cline", state, 120, "none", True)
+    calls: list[str] = []
+
+    def session(role: str, mission: str, statuses: tuple[str, ...],
+                **options: object) -> dict[str, object]:
+        calls.append(role)
+        if "ready" in statuses:
+            return {"status": "ready", "summary": "Add a tool",
+                    "task_id": "Q2", "role": "coder", "hardware": "none",
+                    "acceptance": ["Create file"]}
+        if role == "coder":
+            (tmp_path / "research").mkdir()
+            (tmp_path / "research/tool.py").write_text("pass\n", encoding="utf-8")
+            return {"status": "done", "summary": "Added tool"}
+        if role == "reviewer":
+            return {"status": "pass", "summary": "Reviewed tool"}
+        (tmp_path / "docs/TASKS.md").write_text("Q2: done\n", encoding="utf-8")
+        return {"status": "recorded", "summary": "Board updated"}
+
+    before = snapshot(tmp_path).head
+    with (
+        patch.object(supervisor, "session", side_effect=session),
+        patch.object(supervisor, "checks"),
+    ):
+        assert supervisor.cycle()
+    assert calls == ["pm", "coder", "reviewer", "pm"]
+    after = snapshot(tmp_path)
+    assert not after.changed and after.head != before
+
+
+def test_readonly_session_cannot_modify_files(tmp_path: Path) -> None:
+    state = init_repo(tmp_path)
+    supervisor = Supervisor(tmp_path, "cline", state, 120, "none", False)
+
+    def invoke_fake(*args: object) -> int:
+        (tmp_path / "unapproved.py").write_text("pass\n", encoding="utf-8")
+        return 0
+
+    with (
+        patch("orchestration.run.invoke", side_effect=invoke_fake),
+        pytest.raises(Halt, match="read-only"),
+    ):
+        supervisor.session("reviewer", "Review", ("pass",), read_only=True)
+    assert (tmp_path / "unapproved.py").exists()

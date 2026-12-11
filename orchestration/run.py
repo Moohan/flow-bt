@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -50,21 +51,34 @@ class Snapshot:
     fingerprint: str
 
 
+def content_fingerprint(root: Path, names: set[str] | frozenset[str]) -> str:
+    """Hash paths and working-tree bytes, independent of index staging."""
+    digest = hashlib.sha256()
+    for name in sorted(names):
+        path = root / name
+        digest.update(os.fsencode(name) + b"\0")
+        if path.is_symlink():
+            raise Halt(f"Unexpected symlink in change set: {name}")
+        if not path.exists():
+            digest.update(b"deleted\0")
+            continue
+        if not path.is_file():
+            raise Halt(f"Unexpected filesystem entry: {name}")
+        mode = stat.S_IMODE(path.stat().st_mode)
+        digest.update(f"file:{mode:o}:".encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def snapshot(root: Path) -> Snapshot:
     tracked = paths(git(root, "diff", "--name-only", "--no-renames", "-z", "HEAD"))
     staged = paths(git(root, "diff", "--cached", "--name-only", "--no-renames", "-z"))
     untracked = paths(git(root, "ls-files", "--others", "--exclude-standard", "-z"))
-    digest = hashlib.sha256(git(root, "diff", "--binary", "--no-renames", "HEAD"))
-    for name in sorted(untracked):
-        path = root / name
-        if path.is_symlink() or not path.is_file():
-            raise Halt(f"Unexpected untracked filesystem entry: {name}")
-        digest.update(os.fsencode(name) + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    changed = frozenset(tracked | staged | untracked)
     return Snapshot(
         git(root, "rev-parse", "HEAD").strip(),
         git(root, "branch", "--show-current").strip(),
-        frozenset(staged), frozenset(tracked | untracked), digest.hexdigest(),
+        frozenset(staged), changed, content_fingerprint(root, changed),
     )
 
 
@@ -159,7 +173,11 @@ def invoke(args: list[str], root: Path, prompt: str, log: Path,
             process.communicate(prompt.encode("utf-8"), timeout=timeout + 30)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
             terminate_tree(process)
-            raise Halt("Cline interrupted or timed out; inspect before rerunning") from exc
+            raise Halt(
+                "Cline interrupted or timed out; inspect before rerunning"
+            ) from exc
+        if process.returncode is None:
+            raise Halt("Cline did not report an exit code")
         return process.returncode
 
 
@@ -174,9 +192,6 @@ class Supervisor:
         self.commit = commit
         self.attempted: set[str] = set()
         self.counter = 0
-        self.existing_fixtures = {
-            name for name in paths(git(root, "ls-files", "-z", "tests/fixtures/"))
-        }
 
     def record(self, **fields: object) -> None:
         row = {"utc": datetime.now(UTC).isoformat(), **fields}
@@ -219,7 +234,9 @@ class Supervisor:
                 if not retry or attempt or initial != after:
                     raise
                 # Retry the same role alias; provider failover belongs to LiteLLM.
-                self.record(stage=tag, event="retry", reason="no edits; invalid/failed run")
+                self.record(
+                    stage=tag, event="retry", reason="no edits; invalid/failed run"
+                )
                 time.sleep(10)
                 continue
             return value
@@ -242,6 +259,9 @@ class Supervisor:
 
     def cycle(self) -> bool:
         start = snapshot(self.root)
+        self.existing_fixtures = paths(
+            git(self.root, "ls-files", "-z", "tests/fixtures/")
+        )
         if start.changed or start.staged:
             raise Halt("Working tree must be clean at the start of a cycle")
         plan = self.session(
@@ -273,7 +293,9 @@ class Supervisor:
         if worker["status"] == "blocked":
             self.record(task=task, event="blocked", reason=worker["summary"])
             if after.changed:
-                raise Halt("Blocked task has unreviewed edits; preserved for inspection")
+                raise Halt(
+                    "Blocked task has unreviewed edits; preserved for inspection"
+                )
             return True
         if not after.changed:
             raise Halt("Worker reported done without a tracked deliverable")
@@ -320,10 +342,10 @@ class Supervisor:
         # Compare reviewed files without changing anything on disk.
         if final.changed - {BOARD} != approved.changed:
             raise Halt("PM changed paths outside the board")
-        # git diff excluding the board plus untracked contents must be unchanged.
-        # The worker cannot edit BOARD, so compare the reviewed fingerprint
-        # against the same snapshot with BOARD excluded.
-        if snapshot_excluding_board(self.root) != approved.fingerprint:
+        if (
+            content_fingerprint(self.root, final.changed - {BOARD})
+            != approved.fingerprint
+        ):
             raise Halt("PM modified reviewed content")
         if board_before == board_after:
             raise Halt("PM did not record the task outcome on the board")
@@ -331,7 +353,11 @@ class Supervisor:
         if self.commit:
             git(self.root, "add", "-A", "--", *sorted(final.changed))
             staged = snapshot(self.root)
-            if staged.staged != final.changed or staged.fingerprint != final.fingerprint:
+            if (
+                staged.staged != final.changed
+                or staged.fingerprint != final.fingerprint
+                or git(self.root, "diff", "--name-only", "-z")
+            ):
                 raise Halt("Staged content differs from approved changes")
             git(self.root, "commit", "-m", f"harness: {task} reviewed increment")
             self.record(task=task, event="committed",
@@ -339,17 +365,6 @@ class Supervisor:
         else:
             self.record(task=task, event="reviewed", commit=False)
         return True
-
-
-def snapshot_excluding_board(root: Path) -> str:
-    digest = hashlib.sha256(
-        git(root, "diff", "--binary", "--no-renames", "HEAD", "--", ".", f":!{BOARD}")
-    )
-    for name in sorted(paths(git(root, "ls-files", "--others", "--exclude-standard", "-z"))):
-        if name != BOARD:
-            digest.update(os.fsencode(name) + b"\0")
-            digest.update(hashlib.sha256((root / name).read_bytes()).digest())
-    return digest.hexdigest()
 
 
 def positive(value: str) -> int:
@@ -374,7 +389,10 @@ def main() -> int:
     if executable is None:
         parser.error("Cline CLI not found on PATH; configure it first")
     initial = snapshot(ROOT)
-    if initial.changed or initial.staged or initial.branch in {b"", b"main", b"agent-harness"}:
+    if (
+        initial.changed or initial.staged
+        or initial.branch in {b"", b"main", b"agent-harness"}
+    ):
         parser.error("Use a clean, dedicated local work branch; no automatic switching")
     state = ROOT / ".harness"
     state.mkdir(exist_ok=True)
@@ -383,7 +401,9 @@ def main() -> int:
         with lock.open("x", encoding="utf-8") as handle:
             handle.write(str(os.getpid()))
     except FileExistsError:
-        parser.error("Supervisor lock exists; verify no run is active before removing it")
+        parser.error(
+            "Supervisor lock exists; verify no run is active before removing it"
+        )
     try:
         run_dir = state / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         run_dir.mkdir()
