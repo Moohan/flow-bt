@@ -19,6 +19,14 @@ automatically injected together. Read only the role assigned in the prompt.
   pre-existing changes. Automated runs require a clean dedicated branch.
   The supervisor alone may create an explicitly enabled local commit.
 
+## Task-specific skills
+
+Project skills are in .cline/skills/. Use the relevant procedure when
+the task matches; if skill discovery is unavailable in the CLI, read its
+SKILL.md directly. Skills supplement the assigned role and hardware
+ceiling, never override them. Do not install external skills or MCP
+servers automatically.
+
 ## Evidence and completion
 
 - Research records facts, inference, confidence and limitations separately.

@@ -27,3 +27,8 @@ multiple independent captures; retain competing explanations. Negative
 results record conditions, confounders and what is genuinely ruled out.
 Update canonical docs and evidence index; do not create a duplicate report.
 Write the requested structured outcome only after verifying the files exist.
+
+Use flow-evidence-reconciliation for local evidence, flow-capture-analysis
+for offline protocol analysis, and flow-hardware-probe for explicitly allowed
+hardware work. Load the corresponding .cline/skills/<name>/SKILL.md directly
+if skill discovery is unavailable. A skill does not grant hardware access.

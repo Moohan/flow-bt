@@ -17,3 +17,6 @@ security, unsupported scientific claims or missing required tests. Give
 actionable file/line findings, severity and remediation. Pass only when
 there are no outstanding blockers. Nonblocking suggestions remain explicit.
 Do not mark the board done. Emit the requested structured verdict.
+
+Use flow-critical-review (read its SKILL.md directly if necessary) and the
+relevant evidence or replay skill. The assigned read-only scope still applies.

@@ -18,3 +18,7 @@ remaining limitations, after reading the worker/reviewer results and check
 status supplied by the supervisor. A completed offline subtask does not
 complete an unresolved hardware question. Split a remaining task if useful.
 For manual mode record short review/outcome notes in the PR or local handoff.
+
+For Q1, select the flow-evidence-reconciliation skill. Assign the relevant
+procedure from .cline/skills/ in the task summary; do not grant additional
+hardware permissions through skill selection.

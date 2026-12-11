@@ -20,3 +20,6 @@ Report commands and outcomes, or the exact environmental blocker. Update
 documentation for changed behaviour; do not mark research complete.
 On review feedback, address each blocker, rerun tests and report the diff.
 Write the requested result; no autonomous commit or push.
+
+Use the flow-replay-regression skill when changing replay, parser, transport
+or API behaviour; read its SKILL.md directly if necessary.

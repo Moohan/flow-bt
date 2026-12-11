@@ -26,6 +26,32 @@ Cline CLI 3.0.75 previously used `--act --auto-approve true`; confirm
 See [Cline CLI reference](https://docs.cline.bot/cli/cli-reference)
 and [upstream CLI README](https://github.com/cline/cline/tree/main/apps/cli).
 
+## Task-specific skills
+
+The version-controlled project skills under .cline/skills/ provide
+repeatable procedures without loading all research instructions into
+each session. See [Cline skills documentation](https://docs.cline.bot/customization/skills).
+
+| Skill | Typical tasks |
+|---|---|
+| flow-evidence-reconciliation | Q1 and contradictory local findings |
+| flow-capture-analysis | Q3/Q4/Q6, framing, cursor and channel analysis |
+| flow-replay-regression | Q2/Q8, parser/replay/client changes |
+| flow-hardware-probe | Q5 and explicitly approved positive controls |
+| flow-critical-review | Independent review gate |
+
+Check discovery with `cline config skills` on CLI versions that support it.
+If automatic activation is unavailable, role briefs direct agents to read
+the relevant SKILL.md explicitly. Skills are procedural guidance, not an
+execution sandbox or permission grant. Keep shared rules authoritative;
+do not duplicate role prompts or canonical evidence inside skills.
+
+There is no need to install additional skills packages, MCP servers or
+hooks for this workflow. The existing supervisor runs the review and
+checks, and the maintained Python tools handle capture analysis locally.
+Treat logs, ignored captures and provider configuration as sensitive;
+avoid sending them wholesale to the router.
+
 ## Safe start on Windows
 
 First reconcile local work: inspect `git status`, recent commits, and any
