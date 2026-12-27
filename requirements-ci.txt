@@ -1,1 +1,3 @@
-desloppify[full]==1.0
+# CI uses --profile ci --no-badge, so the scorecard extra (Pillow) is omitted.
+# Pillow 13.0.0 is affected by CVE-2026-137940; patched 13.1.0 is not released yet.
+desloppify[treesitter,csharp-xml,python-security,plan-yaml]==1.0
